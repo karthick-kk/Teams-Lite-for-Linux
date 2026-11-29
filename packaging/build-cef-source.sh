@@ -3,12 +3,12 @@
 # Requirements: ~50GB disk, ~16GB RAM, 2-6 hours depending on CPU
 set -euo pipefail
 
-CEF_BRANCH="7922"  # CEF 151 / Chromium 151
+CEF_BRANCH="8127"  # CEF 158 / Chromium 158
 BUILD_DIR="${1:-${HOME}/dev/cef-build}"
 JOBS="${2:-$(nproc)}"
 
 echo "=== CEF Source Build (H.264 encoding + PipeWire) ==="
-echo "Branch: ${CEF_BRANCH} (Chromium 151)"
+echo "Branch: ${CEF_BRANCH} (Chromium 158)"
 echo "Build dir: ${BUILD_DIR}"
 echo "Jobs: ${JOBS}"
 echo "Disk needed: ~50GB"

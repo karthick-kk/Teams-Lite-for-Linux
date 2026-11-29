@@ -15,3 +15,6 @@ Thumbs.db
 .opencode/
 .ericai_authrecord
 docs/
+node_modules/
+.memsearch/
+.qwen/

@@ -92,28 +92,62 @@ static std::string escape_css_for_js(const std::string& css) {
 
 // Parse CSS variable declarations from theme CSS
 // Returns pairs of (variable-name, value)
+// Strip CSS comments so they cannot confuse declaration scanning
+static std::string strip_css_comments(const std::string& css) {
+    std::string out;
+    out.reserve(css.size());
+    size_t i = 0;
+    while (i < css.size()) {
+        if (i + 1 < css.size() && css[i] == '/' && css[i + 1] == '*') {
+            auto end = css.find("*/", i + 2);
+            if (end == std::string::npos) break;
+            i = end + 2;
+            out += ' ';
+            continue;
+        }
+        out += css[i++];
+    }
+    return out;
+}
+
 static std::vector<std::pair<std::string, std::string>> parse_css_vars(const std::string& css) {
     std::vector<std::pair<std::string, std::string>> vars;
+    const std::string src = strip_css_comments(css);
     size_t pos = 0;
-    while (pos < css.size()) {
+    while (pos < src.size()) {
         // Find --varName
-        auto dash = css.find("--", pos);
+        auto dash = src.find("--", pos);
         if (dash == std::string::npos) break;
 
+        // A custom property declaration must be preceded by '{' or ';' —
+        // i.e. it sits at the start of a declaration. This skips matches
+        // inside selectors (e.g. [style*="var(--colorBrand...)"]) and inside
+        // var() function calls.
+        if (dash > 0) {
+            size_t p = dash - 1;
+            while (p > 0 && (src[p] == ' ' || src[p] == '\t' || src[p] == '\n' || src[p] == '\r'))
+                --p;
+            char prev = src[p];
+            if (prev != '{' && prev != ';') {
+                pos = dash + 2;
+                continue;
+            }
+        }
+
         // Find the colon
-        auto colon = css.find(':', dash);
+        auto colon = src.find(':', dash);
         if (colon == std::string::npos) break;
 
-        std::string name = css.substr(dash, colon - dash);
+        std::string name = src.substr(dash, colon - dash);
         // Trim name
         while (!name.empty() && (name.back() == ' ' || name.back() == '\t')) name.pop_back();
 
         // Find the value (up to ; or })
         auto val_start = colon + 1;
-        auto val_end = css.find_first_of(";}", val_start);
-        if (val_end == std::string::npos) val_end = css.size();
+        auto val_end = src.find_first_of(";}", val_start);
+        if (val_end == std::string::npos) val_end = src.size();
 
-        std::string value = css.substr(val_start, val_end - val_start);
+        std::string value = src.substr(val_start, val_end - val_start);
         // Trim value and remove !important
         while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.erase(0, 1);
         while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.pop_back();
@@ -130,6 +164,29 @@ static std::vector<std::pair<std::string, std::string>> parse_css_vars(const std
         pos = val_end + 1;
     }
     return vars;
+}
+
+// Build a stylesheet that force-applies every theme variable with !important
+// at high specificity. Griffel/Fluent UI swaps CSS variables on
+// .fui-FluentProvider and body, so :root alone is not enough — Teams re-renders
+// kept winning over our appended <style>. This block outranks those rules
+// because it targets all of them with !important.
+//
+// This is what keeps the theme stable over time: it is declarative, so it
+// applies to DOM nodes that do not exist yet. The element scanner below only
+// has to handle hardcoded rgb() literals.
+static std::string build_vars_override_css(const std::string& css) {
+    auto vars = parse_css_vars(css);
+    if (vars.empty()) return "";
+
+    std::ostringstream out;
+    out << ":root,html,body,.fui-FluentProvider,[class*=\"fui-FluentProvider\"],"
+           "[class*=\"fui-Theme\"],[data-tfl-theme-scope]{";
+    for (const auto& [name, value] : vars) {
+        out << name << ":" << value << "!important;";
+    }
+    out << "}";
+    return out.str();
 }
 
 // Helper to build the color map JS object string
@@ -158,29 +215,9 @@ static std::string build_color_map_js(const std::string& css) {
         "}";
 }
 
-// Runs in OnLoadStart — before Teams' JS bootstraps
-std::string theme_get_hook_js(const std::string& css) {
-    std::string colorMapJs = build_color_map_js(css);
-    return "(function(){"
-           "var colorMap=" + colorMapJs + ";"
-           "var origInsertRule=CSSStyleSheet.prototype.insertRule;"
-           "CSSStyleSheet.prototype.insertRule=function(rule,index){"
-           "  var r=rule;"
-           "  for(var k in colorMap){"
-           "    if(r.indexOf(k)!==-1)r=r.split(k).join(colorMap[k]);"
-           "  }"
-           "  return origInsertRule.call(this,r,index);"
-           "};"
-           "window.__tfl_origInsertRule=origInsertRule;"
-           "window.__tfl_colorMap=colorMap;"
-           "})();";
-}
-
-// Runs in OnLoadEnd — after page loads
-std::string theme_get_inject_js(const std::string& css) {
+// Build the two literal-color maps used by the element scanner.
+static std::string build_scanner_maps_js(const std::string& css) {
     auto vars = parse_css_vars(css);
-    std::string escaped_full = escape_css_for_js(css);
-
     std::string brand = "#E95420", brandFg = "#F18A5F";
     std::string bubbleBg = "#3B1035";
     for (const auto& [name, value] : vars) {
@@ -189,17 +226,8 @@ std::string theme_get_inject_js(const std::string& css) {
         else if (name == "--tflBubbleBackground") bubbleBg = value;
     }
 
-    // Part 1: <style> tag + Part 2: element scanner + Part 3: hover rule generator
-    std::string js =
-        // Part 1: inject the CSS file as a <style> element
-        "(function(){"
-        "var el=document.getElementById('tfl-theme');"
-        "if(!el){el=document.createElement('style');el.id='tfl-theme';document.head.appendChild(el);}"
-        "el.textContent='" + escaped_full + "';"
-        "})();\n"
-
-        // Part 2: element scanner on a timer (separate IIFE so part 1 works even if this errors)
-        "(function(){"
+    return
+        // Foreground / accent literals
         "var map={"
         "'rgb(127, 133, 245)':'" + brandFg + "',"
         "'rgb(117, 121, 235)':'" + brandFg + "',"
@@ -208,7 +236,7 @@ std::string theme_get_inject_js(const std::string& css) {
         "'rgb(232, 235, 250)':'" + brandFg + "',"
         "'rgb(98, 100, 167)':'" + brand + "'"
         "};"
-        // Separate map for backgrounds — message bubbles get a subtler tint
+        // Backgrounds — message bubbles get a subtler tint
         "var bgMap={"
         "'rgb(127, 133, 245)':'" + brand + "',"
         "'rgb(91, 95, 199)':'" + brand + "',"
@@ -219,41 +247,227 @@ std::string theme_get_inject_js(const std::string& css) {
         "'rgb(98, 100, 167)':'" + bubbleBg + "',"
         "'rgb(43, 43, 64)':'" + bubbleBg + "'"
         "};"
-        "function scan(){"
-        "var els=document.querySelectorAll('*');"
-        "for(var i=0;i<els.length;i++){"
-        "try{"
-        "var s=getComputedStyle(els[i]);"
-        "if(map[s.color])els[i].style.setProperty('color',map[s.color],'important');"
-        "if(bgMap[s.backgroundColor])els[i].style.setProperty('background-color',bgMap[s.backgroundColor],'important');"
-        "if(map[s.borderColor])els[i].style.setProperty('border-color',map[s.borderColor],'important');"
-        // SVG fill and stroke
-        "if(map[s.fill])els[i].style.setProperty('fill',map[s.fill],'important');"
-        "if(map[s.stroke])els[i].style.setProperty('stroke',map[s.stroke],'important');"
-        // Also check SVG elements via attribute
-        "if(els[i].tagName==='path'||els[i].tagName==='circle'||els[i].tagName==='rect'||els[i].tagName==='polygon'||els[i].tagName==='svg'){"
-        "var f=els[i].getAttribute('fill');"
-        "if(f){"
-        "var fl=f.toLowerCase();"
-        "if(fl==='#7f85f5'||fl==='#5b5fc7'||fl==='#7579eb'||fl==='#9299f7'||fl==='#444791'||fl==='#4f52b2'||fl==='#6264a7'||fl==='#3d3e78'||fl==='#383966'){"
-        "els[i].setAttribute('fill','" + brand + "');"
-        "}"
-        "}"
-        "}"
-        "}catch(e){}"
-        "}"
-        "}"
-        "// Scan: rapid at first for initial render, then slow for scroll/lazy-load\n"
-        "var scanCount=0;"
-        "function scheduleScan(){"
-        "  scanCount++;"
-        "  scan();"
-        "  if(scanCount<3)setTimeout(scheduleScan,1000);"
-        "  else if(scanCount<30)setTimeout(scheduleScan,3000);"
-        "}"
-        "setTimeout(scheduleScan,1500);"
-        // Part 3: scan CSSOM for :hover rules — run once after Teams has loaded
-        "setTimeout(function(){"
+        "var brandFill='" + brand + "';";
+}
+
+// Runs in OnLoadStart — before Teams' JS bootstraps.
+//
+// Installs everything that must outlive a single render pass:
+//   1. Rewrites of CSSStyleSheet insertion APIs (insertRule/addRule/replaceSync/
+//      replace) so Griffel rules are themed as they are created.
+//   2. A MutationObserver that themes nodes added later — new messages,
+//      switched chats, virtualized lists, lazy-loaded panels. This replaces the
+//      old fixed-count setTimeout scanner, which stopped after ~90s and let the
+//      UI drift back to stock colors mid-session.
+std::string theme_get_hook_js(const std::string& css) {
+    std::string colorMapJs = build_color_map_js(css);
+    std::string mapsJs = build_scanner_maps_js(css);
+    std::string varsCss = escape_css_for_js(build_vars_override_css(css));
+    std::string fullCss = escape_css_for_js(css);
+
+    return "(function(){"
+           "if(window.__tflThemeHookInstalled)return;"
+           "window.__tflThemeHookInstalled=true;"
+           "window.__tflCss='" + fullCss + "';"
+
+           "var colorMap=" + colorMapJs + ";"
+           + mapsJs +
+
+           "function remap(text){"
+           "  for(var k in colorMap){"
+           "    if(text.indexOf(k)!==-1)text=text.split(k).join(colorMap[k]);"
+           "  }"
+           "  return text;"
+           "}"
+
+           // --- CSSOM insertion hooks ---
+           "var origInsertRule=CSSStyleSheet.prototype.insertRule;"
+           "CSSStyleSheet.prototype.insertRule=function(rule,index){"
+           "  try{if(typeof rule==='string')rule=remap(rule);}catch(e){}"
+           "  return origInsertRule.call(this,rule,index);"
+           "};"
+           "window.__tfl_origInsertRule=origInsertRule;"
+           "window.__tfl_colorMap=colorMap;"
+
+           // Legacy API, still used by some of Teams' older bundles
+           "if(CSSStyleSheet.prototype.addRule){"
+           "  var origAddRule=CSSStyleSheet.prototype.addRule;"
+           "  CSSStyleSheet.prototype.addRule=function(sel,decl,index){"
+           "    try{"
+           "      if(typeof sel==='string')sel=remap(sel);"
+           "      if(typeof decl==='string')decl=remap(decl);"
+           "    }catch(e){}"
+           "    return origAddRule.call(this,sel,decl,index);"
+           "  };"
+           "}"
+
+           // Constructable stylesheets — used by modern Griffel
+           "if(CSSStyleSheet.prototype.replaceSync){"
+           "  var origReplaceSync=CSSStyleSheet.prototype.replaceSync;"
+           "  CSSStyleSheet.prototype.replaceSync=function(text){"
+           "    try{if(typeof text==='string')text=remap(text);}catch(e){}"
+           "    return origReplaceSync.call(this,text);"
+           "  };"
+           "}"
+           "if(CSSStyleSheet.prototype.replace){"
+           "  var origReplace=CSSStyleSheet.prototype.replace;"
+           "  CSSStyleSheet.prototype.replace=function(text){"
+           "    try{if(typeof text==='string')text=remap(text);}catch(e){}"
+           "    return origReplace.call(this,text);"
+           "  };"
+           "}"
+
+           // --- Element scanner ---
+           // Remembers which inline properties we set. The flag alone is not
+           // trustworthy: Teams re-renders wipe inline styles, so verify the
+           // properties survived before skipping. Only childList is observed,
+           // so setting styles here cannot re-trigger the observer.
+           "var SVG_TAGS={path:1,circle:1,rect:1,polygon:1,svg:1,use:1,g:1};"
+           "function applyTo(el){"
+           "  if(!el||el.nodeType!==1)return;"
+           "  try{"
+           "    if(el.__tflThemed===1&&el.__tflProps){"
+           "      var intact=true;"
+           "      for(var i=0;i<el.__tflProps.length;i++){"
+           "        if(!el.style.getPropertyValue(el.__tflProps[i])){intact=false;break;}"
+           "      }"
+           "      if(intact)return;"
+           "    }"
+           "    var s=getComputedStyle(el);"
+           "    var applied=[];"
+           "    if(map[s.color]){el.style.setProperty('color',map[s.color],'important');applied.push('color');}"
+           "    if(bgMap[s.backgroundColor]){el.style.setProperty('background-color',bgMap[s.backgroundColor],'important');applied.push('background-color');}"
+           "    if(map[s.borderColor]){el.style.setProperty('border-color',map[s.borderColor],'important');applied.push('border-color');}"
+           "    if(map[s.fill]){el.style.setProperty('fill',map[s.fill],'important');applied.push('fill');}"
+           "    if(map[s.stroke]){el.style.setProperty('stroke',map[s.stroke],'important');applied.push('stroke');}"
+           "    var tag=el.tagName;"
+           "    if(tag){tag=tag.toLowerCase();}"
+           "    if(SVG_TAGS[tag]){"
+           "      var f=el.getAttribute('fill');"
+           "      if(f){"
+           "        var fl=f.toLowerCase();"
+           "        if(fl==='#7f85f5'||fl==='#5b5fc7'||fl==='#7579eb'||fl==='#9299f7'||"
+           "           fl==='#444791'||fl==='#4f52b2'||fl==='#6264a7'||fl==='#3d3e78'||fl==='#383966'){"
+           "          el.setAttribute('fill',brandFill);"
+           "        }"
+           "      }"
+           "    }"
+           "    el.__tflThemed=1;"
+           "    el.__tflProps=applied;"
+           "  }catch(e){}"
+           "}"
+           "window.__tflApplyTo=applyTo;"
+
+           "function scanTree(root){"
+           "  if(!root)return;"
+           "  if(root.nodeType===1)applyTo(root);"
+           "  var list=root.querySelectorAll?root.querySelectorAll('*'):[];"
+           "  for(var i=0;i<list.length;i++)applyTo(list[i]);"
+           "}"
+           "window.__tflScanTree=scanTree;"
+
+           // --- Continuous re-theming of new DOM ---
+           "function startObserver(){"
+           "  if(window.__tflObserver||!document.documentElement)return;"
+           "  var pending=[];"
+           "  var scheduled=false;"
+           "  function flush(){"
+           "    scheduled=false;"
+           "    var batch=pending;pending=[];"
+           "    for(var i=0;i<batch.length;i++){"
+           "      var n=batch[i];"
+           "      if(n&&n.isConnected)scanTree(n);"
+           "    }"
+           "  }"
+           "  var obs=new MutationObserver(function(records){"
+           "    for(var i=0;i<records.length;i++){"
+           "      var added=records[i].addedNodes;"
+           "      for(var j=0;j<added.length;j++)pending.push(added[j]);"
+           "    }"
+           "    if(pending.length&&!scheduled){"
+           "      scheduled=true;"
+           "      setTimeout(flush,120);"
+           "    }"
+           "  });"
+           "  obs.observe(document.documentElement,{childList:true,subtree:true});"
+           "  window.__tflObserver=obs;"
+           "}"
+           "if(document.documentElement){startObserver();}"
+           "else{document.addEventListener('DOMContentLoaded',startObserver,{once:true});}"
+
+           // --- Stylesheet recovery + slow safety sweep ---
+           // Teams occasionally replaces <head> content; re-add our style tags if
+           // they disappear, and re-scan anything a re-render reset.
+           "var varsCss='" + varsCss + "';"
+           "function ensureStyles(){"
+           "  if(!document.head)return;"
+           "  if(!document.getElementById('tfl-theme-vars')){"
+           "    var v=document.createElement('style');"
+           "    v.id='tfl-theme-vars';"
+           "    v.textContent=varsCss;"
+           "    document.head.appendChild(v);"
+           "  }"
+           "  if(window.__tflCss&&!document.getElementById('tfl-theme')){"
+           "    var el=document.createElement('style');"
+           "    el.id='tfl-theme';"
+           "    el.textContent=window.__tflCss;"
+           "    document.head.appendChild(el);"
+           "  }"
+           "}"
+           "window.__tflEnsureStyles=ensureStyles;"
+           "function sweep(){"
+           "  ensureStyles();"
+           "  if(!document.body)return;"
+           "  var all=document.body.querySelectorAll('*');"
+           "  for(var i=0;i<all.length;i++)applyTo(all[i]);"
+           "}"
+           "setInterval(sweep,15000);"
+           "})();";
+}
+
+// Runs in OnLoadEnd — after page load.
+// Injects the theme CSS itself and kicks off a first full scan. All long-lived
+// machinery (hooks, observer, sweeps) already came from theme_get_hook_js.
+std::string theme_get_inject_js(const std::string& css) {
+    std::string escaped_full = escape_css_for_js(css);
+    std::string varsCss = escape_css_for_js(build_vars_override_css(css));
+    std::string colorMapJs = build_color_map_js(css);
+
+    std::string js =
+        "(function(){"
+
+        // Make the raw CSS available for the self-healing style check
+        "window.__tflCss='" + escaped_full + "';"
+
+        // Part 1: high-specificity variable overrides. Declarative, so new DOM
+        // inherits themed values automatically.
+        "(function(){"
+        "  if(!document.head)return;"
+        "  var v=document.getElementById('tfl-theme-vars');"
+        "  if(!v){v=document.createElement('style');v.id='tfl-theme-vars';document.head.appendChild(v);}"
+        "  v.textContent='" + varsCss + "';"
+        "})();"
+
+        // Part 2: the theme CSS file itself
+        "(function(){"
+        "  if(!document.head)return;"
+        "  var el=document.getElementById('tfl-theme');"
+        "  if(!el){el=document.createElement('style');el.id='tfl-theme';document.head.appendChild(el);}"
+        "  el.textContent='" + escaped_full + "';"
+        "})();"
+
+        // Part 3: initial full scan (no-op if the hook already themed things)
+        "(function(){"
+        "  if(window.__tflScanTree&&document.body)window.__tflScanTree(document.body);"
+        "})();"
+
+        // Part 4: hover rules. Griffel emits these after the first paint, so
+        // scan the CSSOM a few times and merge everything we find.
+        "(function(){"
+        "var map=" + colorMapJs + ";"
+        "var bgLike={'rgb(127, 133, 245)':1,'rgb(91, 95, 199)':1,'rgb(79, 82, 178)':1,"
+        "'rgb(68, 71, 145)':1,'rgb(61, 62, 120)':1,'rgb(56, 57, 102)':1,'rgb(43, 43, 64)':1};"
+        "function collect(){"
         "  var hoverCSS='';"
         "  for(var i=0;i<document.styleSheets.length;i++){"
         "    try{"
@@ -267,19 +481,19 @@ std::string theme_get_inject_js(const std::string& css) {
         "        for(var k in map){"
         "          if(text.indexOf(k)!==-1){text=text.split(k).join(map[k]);changed=true;}"
         "        }"
-        "        for(var k in bgMap){"
-        "          if(text.indexOf(k)!==-1){text=text.split(k).join(bgMap[k]);changed=true;}"
-        "        }"
         "        if(changed)hoverCSS+=text+'\\n';"
         "      }"
         "    }catch(e){}"
         "  }"
-        "  if(hoverCSS){"
-        "    var hel=document.getElementById('tfl-theme-hover');"
-        "    if(!hel){hel=document.createElement('style');hel.id='tfl-theme-hover';document.head.appendChild(hel);}"
-        "    hel.textContent=hoverCSS;"
-        "  }"
-        "},6000);"
+        "  if(!hoverCSS)return;"
+        "  var hel=document.getElementById('tfl-theme-hover');"
+        "  if(!hel){hel=document.createElement('style');hel.id='tfl-theme-hover';document.head.appendChild(hel);}"
+        "  hel.textContent=hoverCSS;"
+        "}"
+        "setTimeout(collect,6000);"
+        "setTimeout(collect,30000);"
+        "})();"
+
         "})();";
 
     return js;

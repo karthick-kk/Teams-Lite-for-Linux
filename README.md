@@ -47,7 +47,7 @@ sudo dnf install gcc-c++ cmake pkg-config gtk3-devel \
 
 ### Download CEF and build
 
-CEF 151 (Chromium 151.0.7922.47) with H.264 encoding and PipeWire screen sharing
+CEF 158 (Chromium 158.0.8127.89) with H.264 encoding and PipeWire screen sharing
 is downloaded from the [TFL GitHub releases](https://github.com/karthick-kk/Teams-Lite-for-Linux/releases):
 
 ```bash
@@ -73,6 +73,33 @@ bash packaging/build-cef-source.sh
 ```
 
 Requires ~50GB disk, ~16GB RAM, 2-6 hours depending on CPU.
+
+Official CEF binaries are built without proprietary codecs, so they cannot decode
+H.264 video calls. That is why the project publishes its own CEF build as a
+release asset named `cef_binary_<chromium-version>_linux64_h264_pipewire.tar.gz`
+under a `cef-<chromium-version>` tag. When bumping the CEF version, that asset
+must be published too — otherwise `download-cef.sh` stops with instructions.
+
+Point the build at any other tarball without editing files:
+
+```bash
+TFL_CEF_VERSION=158.0.8127.89 bash packaging/download-cef.sh /tmp/cef
+TFL_CEF_URL=https://example.com/cef.tar.gz bash packaging/download-cef.sh /tmp/cef
+```
+
+## Testing
+
+Theme injection is checked by a self-contained suite (needs `node`; the
+behavioral tests also need `npm i jsdom`):
+
+```bash
+./tests/theme-js-test.sh
+```
+
+It verifies the generated theme JavaScript parses, that CSS variables are parsed
+from declarations rather than selectors, and that UI rendered long after page
+load still gets themed — the regression that made themes revert to stock
+mid-session.
 
 ## Configuration
 

@@ -8,9 +8,13 @@ void TflApp::OnBeforeCommandLineProcessing(
     const CefString& process_type,
     CefRefPtr<CefCommandLine> command_line) {
 
-    // Native Wayland support
-    command_line->AppendSwitchWithValue("ozone-platform", "wayland");
-    command_line->AppendSwitch("enable-wayland-ime");
+    // Native Wayland support. Only default to Wayland when the user hasn't
+    // picked a platform explicitly, so `--ozone-platform=x11` can be used to
+    // fall back to XWayland (e.g. to diagnose a blank native-Wayland surface).
+    if (!command_line->HasSwitch("ozone-platform")) {
+        command_line->AppendSwitchWithValue("ozone-platform", "wayland");
+        command_line->AppendSwitch("enable-wayland-ime");
+    }
 
     // GPU acceleration
     command_line->AppendSwitch("enable-gpu");
@@ -35,8 +39,8 @@ void TflApp::OnBeforeCommandLineProcessing(
     command_line->AppendSwitchWithValue("enable-features", features);
     fprintf(stderr, "[tfl] VAAPI: %s\n", config_.vaapi ? "enabled" : "disabled");
 
-    // ponytail: disable-features crashes CEF 151 (segfault with any value, even nonsense).
-    // Workaround: use individual switches. Revisit when upgrading CEF.
+    // disable-features crashes older CEF (151 segfaulted with any value).
+    // Workaround: use individual feature switches instead.
     command_line->AppendSwitch("disable-spell-checking");        // was: SpellCheck
     command_line->AppendSwitch("disable-back-forward-cache");    // was: BackForwardCache
 
