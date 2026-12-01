@@ -1,0 +1,37 @@
+[package]
+name = "tfl-recorder"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "tfl-recorder"
+path = "src/main.rs"
+
+[lib]
+name = "tfl_recorder"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tower = "0.5"
+chrono = { version = "0.4", features = ["serde"] }
+
+# Phase 2+ deps — listed now so cargo resolves once
+reqwest = { version = "0.12", features = ["json"] }
+
+# Audio (Phase 1)
+cpal = "0.15"
+libpulse-binding = "2.30"
+libpulse-simple-binding = "2.29"
+ogg = "0.9"
+opus = "0.3"
+
+[dev-dependencies]
+reqwest = { version = "0.12", features = ["json"] }
+tokio-test = "0.4"
