@@ -3,6 +3,11 @@
 # Requirements: ~50GB disk, ~16GB RAM, 2-6 hours depending on CPU
 set -euo pipefail
 
+# Chromium's generators (Dawn/Tint) run the go toolchain they bundle. A GOROOT
+# exported by the host (e.g. a go snap) points that tool at the wrong stdlibs
+# and the build dies with 'version "goX" does not match go tool version'.
+unset GOROOT GOFLAGS
+
 CEF_BRANCH="8127"  # CEF 158 / Chromium 158
 BUILD_DIR="${1:-${HOME}/dev/cef-build}"
 JOBS="${2:-$(nproc)}"
