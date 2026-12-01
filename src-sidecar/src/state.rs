@@ -1,21 +1,16 @@
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::sync::{Arc, Mutex};
 
 /// Global application state shared across axum handlers.
-#[derive(Debug)]
+///
+/// `recording` holds the live [`RecordingSession`] (if any) behind a
+/// `std::sync::Mutex`. The session is `!Send` (it owns a `cpal::Stream` and a
+/// `std::thread::JoinHandle`), so all access goes through `spawn_blocking` in
+/// the axum handlers — never directly from an async context.
 pub struct AppState {
-    /// Current recording session info, or None if not recording.
-    pub recording: RwLock<Option<RecordingState>>,
+    /// Current recording session, or `None` if idle.
+    pub recording: Mutex<Option<crate::recording::RecordingSession>>,
     /// Sidecar configuration loaded at startup.
     pub config: SidecarConfig,
-}
-
-#[derive(Debug, Clone)]
-pub struct RecordingState {
-    pub meeting_id: String,
-    pub title: String,
-    pub folder_path: String,
-    pub started_at: chrono::DateTime<chrono::Utc>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,7 +35,7 @@ impl Default for SidecarConfig {
 impl AppState {
     pub fn new(config: SidecarConfig) -> Arc<Self> {
         Arc::new(Self {
-            recording: RwLock::new(None),
+            recording: Mutex::new(None),
             config,
         })
     }
