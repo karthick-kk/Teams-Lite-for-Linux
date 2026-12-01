@@ -7,12 +7,14 @@
 #include "tray.h"
 #include "theme.h"
 #include "openh264.h"
+#include "sidecar.h"
 #include "include/cef_app.h"
 #include "include/cef_browser.h"
 #include "include/cef_command_line.h"
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_window.h"
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <unistd.h>
 
@@ -129,10 +131,24 @@ int main(int argc, char* argv[]) {
         client->InjectJS(js);
     });
 
+    // Start the recording sidecar (opt-in via TFL_AUTO_RECORD env var until
+    // TflConfig.auto_record lands in Task 8).
+    if (std::getenv("TFL_AUTO_RECORD")) {
+        if (sidecar_start(config)) {
+            fprintf(stderr, "[tfl] Recording sidecar started on port %d\n",
+                    sidecar_get_port());
+        } else {
+            fprintf(stderr, "[tfl] Recording sidecar failed to start (auto-record disabled)\n");
+        }
+    }
+
     fprintf(stderr, "[tfl] Browser loading: %s\n", config.url.c_str());
 
     CefRunMessageLoop();
     idle_monitor_stop();
+
+    // Stop sidecar before CEF shutdown
+    sidecar_stop();
 
     // Release all CEF refs before shutdown
     browser_view = nullptr;

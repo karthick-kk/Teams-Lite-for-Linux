@@ -32,6 +32,7 @@ add_executable(tfl
     src/idle.cc
     src/openh264.cc
     src/theme.cc
+    src/sidecar.cc
 )
 
 target_include_directories(tfl PRIVATE
