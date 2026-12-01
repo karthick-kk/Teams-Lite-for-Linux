@@ -112,6 +112,16 @@ fi
 
 echo "  Found: ${DISTRIB_DIR}"
 
+# The minimal distribution omits libEGL.so / libGLESv2.so, but the CI
+# packaging steps copy them from Release/. Pull them from the GN output.
+RELEASE_GN="${BUILD_DIR}/code/chromium/src/out/Release_GN_x64"
+for lib in libEGL.so libGLESv2.so; do
+    if [ ! -f "${DISTRIB_DIR}/Release/${lib}" ] && [ -f "${RELEASE_GN}/${lib}" ]; then
+        echo "  Adding ${lib} (missing from minimal distrib)"
+        cp "${RELEASE_GN}/${lib}" "${DISTRIB_DIR}/Release/"
+    fi
+done
+
 # --- Install ---
 echo "[7/7] Installing CEF to /tmp/cef..."
 rm -rf /tmp/cef
