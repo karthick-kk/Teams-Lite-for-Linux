@@ -116,6 +116,11 @@ install(FILES data/dev.tfl.teams-for-linux.appdata.xml DESTINATION share/metainf
 install(FILES data/tfl-app.svg DESTINATION share/icons/hicolor/scalable/apps)
 install(DIRECTORY data/themes DESTINATION ${TFL_INSTALL_LIBDIR})
 
+# Sidecar binary (built separately via packaging/build-sidecar.sh).
+# OPTIONAL: the binary is not produced by CMake, so a missing sidecar is
+# skipped at install time rather than aborting the install.
+install(PROGRAMS ${CMAKE_BINARY_DIR}/tfl-recorder DESTINATION ${TFL_INSTALL_LIBDIR} OPTIONAL)
+
 # Generate launcher script
 file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/tfl-launcher
 "#!/bin/sh\nexec \"${CMAKE_INSTALL_PREFIX}/${TFL_INSTALL_LIBDIR}/tfl\" \"$@\"\n")
