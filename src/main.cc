@@ -124,6 +124,17 @@ int main(int argc, char* argv[]) {
                 // sets quit flag + closes window → CanClose returns true → CefQuitMessageLoop
                 g_restart_requested = true;
                 tray_request_quit();
+            },
+            [&config](bool enabled) {
+                if (enabled) {
+                    if (sidecar_start(config)) {
+                        fprintf(stderr, "[tfl] Sidecar started for auto-record\n");
+                    } else {
+                        fprintf(stderr, "[tfl] Sidecar failed to start\n");
+                    }
+                } else {
+                    sidecar_stop();
+                }
             }));
 
     // Start idle-aware presence monitor
@@ -131,9 +142,9 @@ int main(int argc, char* argv[]) {
         client->InjectJS(js);
     });
 
-    // Start the recording sidecar (opt-in via TFL_AUTO_RECORD env var until
-    // TflConfig.auto_record lands in Task 8).
-    if (std::getenv("TFL_AUTO_RECORD")) {
+    // Start the recording sidecar if auto-record is enabled in config.
+    // The tray checkbox toggles this at runtime via the auto-record callback.
+    if (config.auto_record) {
         if (sidecar_start(config)) {
             fprintf(stderr, "[tfl] Recording sidecar started on port %d\n",
                     sidecar_get_port());

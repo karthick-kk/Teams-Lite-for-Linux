@@ -16,6 +16,7 @@ static bool g_quit_requested = false;
 static TflConfig g_config;
 static ThemeChangeCallback g_theme_callback;
 static RestartCallback g_restart_callback;
+static AutoRecordCallback g_auto_record_callback;
 
 // Helper to run a lambda on CEF's UI thread
 class CefLambdaTask : public CefTask {
@@ -100,15 +101,32 @@ static void on_screen_share_audio_toggled(GtkCheckMenuItem* item, gpointer) {
     }
 }
 
+static void on_auto_record_toggled(GtkCheckMenuItem* item, gpointer) {
+    bool enabled = gtk_check_menu_item_get_active(item);
+    fprintf(stderr, "[tfl] Auto-record toggled: %s\n", enabled ? "on" : "off");
+
+    g_config.auto_record = enabled;
+    save_auto_record(g_config, enabled);
+
+    if (g_auto_record_callback) {
+        AutoRecordCallback cb = g_auto_record_callback;
+        CefPostTask(TID_UI, new CefLambdaTask([cb, enabled]() {
+            cb(enabled);
+        }));
+    }
+}
+
 void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
                const TflConfig& config, const std::vector<std::string>& themes,
                ThemeChangeCallback on_theme_change,
-               RestartCallback on_restart) {
+               RestartCallback on_restart,
+               AutoRecordCallback on_auto_record) {
     g_browser = browser;
     g_window = window;
     g_config = config;
     g_theme_callback = std::move(on_theme_change);
     g_restart_callback = std::move(on_restart);
+    g_auto_record_callback = std::move(on_auto_record);
 
     // Find the source SVG icon
     char exe_path[4096];
@@ -258,6 +276,15 @@ void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
     g_signal_connect(ssa_item, "toggled", G_CALLBACK(on_screen_share_audio_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), ssa_item);
 
+    // Separator before recording section
+    gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), gtk_separator_menu_item_new());
+
+    // Auto-record toggle
+    GtkWidget* ar_item = gtk_check_menu_item_new_with_label("Auto-record calls");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ar_item), config.auto_record ? TRUE : FALSE);
+    g_signal_connect(ar_item, "toggled", G_CALLBACK(on_auto_record_toggled), nullptr);
+    gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), ar_item);
+
     // Separator
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), gtk_separator_menu_item_new());
 
@@ -305,5 +332,6 @@ void tray_shutdown() {
     g_window = nullptr;
     g_theme_callback = nullptr;
     g_restart_callback = nullptr;
+    g_auto_record_callback = nullptr;
     fprintf(stderr, "[tfl] Tray shutdown\n");
 }

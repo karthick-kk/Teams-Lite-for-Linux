@@ -18,6 +18,8 @@ struct TflConfig {
     std::string theme = "none";      // theme name or "none" for Teams default
     bool vaapi = true;               // VAAPI hardware video decode (disable to troubleshoot screen share)
     bool screen_share_audio = false; // Share system audio during screen share (opt-in; default off to prevent echo)
+    bool auto_record = false;              // Auto-record Teams calls
+    std::string recording_dir;             // Default: ~/Documents/tfl-recordings (empty = auto)
 };
 
 TflConfig load_config();
@@ -34,5 +36,8 @@ void save_vaapi(const TflConfig& config, bool enabled);
 
 // Save screen share audio toggle to config file
 void save_screen_share_audio(const TflConfig& config, bool enabled);
+
+// Save auto-record toggle to config file
+void save_auto_record(const TflConfig& config, bool enabled);
 
 bool acquire_instance_lock(const std::string& config_dir);

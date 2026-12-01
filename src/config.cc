@@ -54,6 +54,8 @@ static void parse_config_file(const std::string& path, TflConfig& cfg) {
         else if (key == "theme") cfg.theme = val;
         else if (key == "vaapi") cfg.vaapi = (val == "true" || val == "1");
         else if (key == "screen_share_audio") cfg.screen_share_audio = (val == "true" || val == "1");
+        else if (key == "auto_record") cfg.auto_record = (val == "true" || val == "1");
+        else if (key == "recording_dir") cfg.recording_dir = val;
     }
 }
 
@@ -133,6 +135,15 @@ TflConfig load_config() {
     if (std::getenv("TFL_DEV_TOOLS")) cfg.enable_dev_tools = true;
     if (const char* v = std::getenv("TFL_VAAPI")) cfg.vaapi = (std::string(v) == "true" || std::string(v) == "1");
     if (const char* v = std::getenv("TFL_SCREEN_SHARE_AUDIO")) cfg.screen_share_audio = (std::string(v) == "true" || std::string(v) == "1");
+    if (const char* v = std::getenv("TFL_AUTO_RECORD")) {
+        cfg.auto_record = (std::string(v) == "true" || std::string(v) == "1");
+    }
+    if (const char* v = std::getenv("TFL_RECORDING_DIR")) {
+        cfg.recording_dir = v;
+    }
+    if (cfg.recording_dir.empty()) {
+        cfg.recording_dir = home_dir + "/Documents/tfl-recordings";
+    }
     if (const char* t = std::getenv("TFL_IDLE_TIMEOUT")) cfg.idle_timeout = std::atoi(t);
     if (const char* th = std::getenv("TFL_THEME")) cfg.theme = th;
 
@@ -253,6 +264,48 @@ void save_vaapi(const TflConfig& config, bool enabled) {
     }
     if (!found) {
         out << "\nvaapi = " << (enabled ? "true" : "false") << "\n";
+    }
+
+    std::string tmp = config_path + ".tmp";
+    std::ofstream file(tmp);
+    if (file.is_open()) {
+        file << out.str();
+        file.close();
+        std::filesystem::rename(tmp, config_path);
+    }
+}
+
+void save_auto_record(const TflConfig& config, bool enabled) {
+    std::string config_path = config.config_dir + "/config";
+    std::string content;
+
+    std::ifstream in(config_path);
+    if (in.is_open()) {
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        content = ss.str();
+        in.close();
+    }
+
+    bool found = false;
+    std::istringstream stream(content);
+    std::ostringstream out;
+    std::string line;
+    while (std::getline(stream, line)) {
+        std::string trimmed = trim(line);
+        std::string key = trimmed.substr(0, trimmed.find('='));
+        if (key == "auto_record") {
+            out << "auto_record = " << (enabled ? "true" : "false") << "\n";
+            found = true;
+        } else if (trimmed.rfind("# auto_record", 0) == 0) {
+            out << "auto_record = " << (enabled ? "true" : "false") << "\n";
+            found = true;
+        } else {
+            out << line << "\n";
+        }
+    }
+    if (!found) {
+        out << "\nauto_record = " << (enabled ? "true" : "false") << "\n";
     }
 
     std::string tmp = config_path + ".tmp";

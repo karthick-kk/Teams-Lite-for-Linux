@@ -7,6 +7,7 @@
 #include "include/views/cef_window_delegate.h"
 #include "config.h"
 #include "client.h"
+#include "tray.h"
 #include <vector>
 #include <string>
 #include <functional>
@@ -18,7 +19,8 @@ public:
                       const TflConfig& config,
                       CefRefPtr<TflClient> client = nullptr,
                       const std::vector<std::string>& themes = {},
-                      std::function<void()> on_restart = nullptr);
+                      std::function<void()> on_restart = nullptr,
+                      AutoRecordCallback on_auto_record = nullptr);
 
     // CefWindowDelegate
     void OnWindowCreated(CefRefPtr<CefWindow> window) override;
@@ -35,6 +37,7 @@ private:
     CefRefPtr<TflClient> client_;
     std::vector<std::string> themes_;
     std::function<void()> on_restart_;
+    AutoRecordCallback on_auto_record_;
 
     IMPLEMENT_REFCOUNTING(TflWindowDelegate);
     DISALLOW_COPY_AND_ASSIGN(TflWindowDelegate);

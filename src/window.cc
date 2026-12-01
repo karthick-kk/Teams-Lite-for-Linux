@@ -11,9 +11,11 @@ TflWindowDelegate::TflWindowDelegate(CefRefPtr<CefBrowserView> browser_view,
                                      const TflConfig& config,
                                      CefRefPtr<TflClient> client,
                                      const std::vector<std::string>& themes,
-                                     std::function<void()> on_restart)
+                                     std::function<void()> on_restart,
+                                     AutoRecordCallback on_auto_record)
     : browser_view_(browser_view), config_(config), client_(client),
-      themes_(themes), on_restart_(std::move(on_restart)) {}
+      themes_(themes), on_restart_(std::move(on_restart)),
+      on_auto_record_(std::move(on_auto_record)) {}
 
 void TflWindowDelegate::OnWindowCreated(CefRefPtr<CefWindow> window) {
     window->AddChildView(browser_view_);
@@ -29,7 +31,8 @@ void TflWindowDelegate::OnWindowCreated(CefRefPtr<CefWindow> window) {
             [cl](const std::string& theme_name) {
                 if (cl) cl->ApplyTheme(theme_name);
             },
-            restart_cb);
+            restart_cb,
+            on_auto_record_);
     }
 
     // Re-show window when notification is clicked
