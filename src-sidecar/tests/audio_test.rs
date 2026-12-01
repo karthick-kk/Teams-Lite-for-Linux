@@ -1,5 +1,7 @@
+use tfl_recorder::audio::checkpoints::IncrementalSaver;
 use tfl_recorder::audio::encoder::OggEncoder;
 use tfl_recorder::audio::mixer::AudioMixer;
+use std::fs;
 
 #[test]
 fn test_mixer_two_equal_length_streams() {
@@ -68,4 +70,33 @@ fn test_ogg_encoder_produces_valid_output() {
     assert!(!output.is_empty());
     // OGG magic bytes: "OggS"
     assert_eq!(&output[0..4], b"OggS");
+}
+
+#[test]
+fn test_incremental_saver_writes_and_merges() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let checkpoints_dir = tmp.path().join(".checkpoints");
+    let final_path = tmp.path().join("recording.ogg");
+
+    let mut saver = IncrementalSaver::new(&checkpoints_dir, &final_path);
+
+    // Write 3 chunks of fake OGG data
+    saver.add_chunk(b"CHUNK1".to_vec()).unwrap();
+    saver.add_chunk(b"CHUNK2".to_vec()).unwrap();
+    saver.add_chunk(b"CHUNK3".to_vec()).unwrap();
+
+    // Merge into final file
+    saver.finish().unwrap();
+
+    // Final file should contain all chunks concatenated
+    let content = fs::read(&final_path).unwrap();
+    assert_eq!(content, b"CHUNK1CHUNK2CHUNK3");
+
+    // Checkpoints should be cleaned up
+    assert!(checkpoints_dir.exists()); // dir still there
+    let remaining: Vec<_> = fs::read_dir(&checkpoints_dir).unwrap().collect();
+    assert!(
+        remaining.is_empty(),
+        "checkpoint files should be removed after merge"
+    );
 }
