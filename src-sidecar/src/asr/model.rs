@@ -150,39 +150,44 @@ impl ParakeetModel {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read vocab: {}", path.display()))?;
         let mut vocab = Vec::new();
-        let mut blank_idx = 0;
+        let mut blank_idx: Option<i32> = None;
         for (i, line) in content.lines().enumerate() {
             let token = line.split_whitespace().next().unwrap_or("");
             // Replace the SentencePiece space marker (▁, U+2581) with a regular space.
             let token = token.replace('\u{2581}', " ");
             if token == "<blk>" {
-                blank_idx = i as i32;
+                blank_idx = Some(i as i32);
             }
             vocab.push(token);
         }
+        let blank_idx = blank_idx
+            .ok_or_else(|| anyhow!("Vocabulary is missing the <blk> (blank) token"))?;
         Ok((vocab, blank_idx))
     }
 
     /// Transcribe a batch of f32 samples (16kHz mono).
     /// Returns segments with timestamps relative to the start of `samples`.
+    ///
+    /// The input must be 16kHz mono; the caller (ASR worker) resamples to
+    /// 16kHz before invoking this. Non-16kHz input is rejected here rather
+    /// than silently resampled, to avoid dropping trailing audio.
     pub fn transcribe(&self, samples: &[f32], sample_rate: u32) -> Result<Vec<AsrSegment>> {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
 
-        // If input isn't 16kHz, resample. (Our caller pre-resamples, but this
-        // is a safety net.)
-        let samples_16k = if sample_rate != 16000 {
-            self.resample(samples, sample_rate as usize, 16000)?
-        } else {
-            samples.to_vec()
-        };
+        if sample_rate != 16000 {
+            return Err(anyhow!(
+                "ParakeetModel::transcribe requires 16kHz input, got {} Hz",
+                sample_rate
+            ));
+        }
 
-        let samples_len = samples_16k.len() as i64;
+        let samples_len = samples.len() as i64;
 
         // Stage 1: preprocess (nemo128.onnx) — extract mel features.
         // waveforms: [B, N], waveforms_lens: [B]
-        let waveforms = Array2::from_shape_vec((1, samples_16k.len()), samples_16k)?;
+        let waveforms = Array2::from_shape_vec((1, samples.len()), samples.to_vec())?;
         let waveforms_lens = Array1::from_vec(vec![samples_len]);
 
         let preproc_inputs = ort::inputs![
@@ -315,11 +320,15 @@ impl ParakeetModel {
             current_time += frame_duration * (1.0 + duration as f32);
         }
 
-        // Convert tokens to text.
+        // Convert tokens to text. SentencePiece word-boundary markers were
+        // already mapped to spaces when loading the vocab, so a leading marker
+        // shows up as a leading space — trim it (and any stray whitespace).
         let text: String = tokens
             .iter()
             .map(|&t| self.vocab.get(t as usize).cloned().unwrap_or_default())
-            .collect::<String>();
+            .collect::<String>()
+            .trim()
+            .to_string();
 
         if text.trim().is_empty() {
             return Ok(Vec::new());
@@ -330,14 +339,5 @@ impl ParakeetModel {
         let start = timestamps.first().copied().unwrap_or(0.0);
         let end = current_time;
         Ok(vec![AsrSegment { text, start, end }])
-    }
-
-    /// Linear resampling (48→16kHz) using rubato.
-    fn resample(&self, samples: &[f32], in_rate: usize, out_rate: usize) -> Result<Vec<f32>> {
-        use rubato::Resampler;
-        let input = vec![samples.to_vec()];
-        let mut resampler = rubato::FftFixedIn::<f32>::new(in_rate, out_rate, 1024, 2, 1)?;
-        let resampled = resampler.process(&input, None)?;
-        Ok(resampled.into_iter().next().unwrap_or_default())
     }
 }
