@@ -293,16 +293,36 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_creates_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("diarization");
-        assert!(!dir.exists());
+    fn test_extract_model_from_tarbz2_roundtrip() {
+        // Build a tar.bz2 in memory containing model.onnx, extract it, verify.
+        // (No network access — deterministic and fast.)
+        let payload = b"fake-onnx-bytes";
+        let mut tar_bytes = Vec::new();
+        {
+            let enc = flate2::write::BzEncoder::new(
+                &mut tar_bytes,
+                flate2::Compression::default(),
+            );
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_mtime(0);
+            header.set_cksum();
+            builder
+                .append_data(
+                    &mut header,
+                    "sherpa-onnx-pyannote-segmentation-3-0/model.onnx",
+                    payload,
+                )
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
 
-        // This will attempt to download — it will fail in CI/headless.
-        // We test only that the directory gets created.
-        let _ = ensure_diarization_models(tmp.path());
-        // Dir should exist even if download failed.
-        assert!(dir.exists());
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("model.onnx");
+        extract_model_from_tarbz2(&tar_bytes, &out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), payload);
     }
 }
 ```
@@ -332,7 +352,7 @@ Create `src-sidecar/src/diarize/segmentation.rs`:
 - [ ] **Step 6: Run tests to verify model download module works**
 
 Run: `cd src-sidecar && cargo test diarize::models -- --nocapture`
-Expected: Both tests pass (test 2 creates the dir, download may fail but dir exists).
+Expected: Both tests pass (idempotent check + tar.bz2 roundtrip, no network needed).
 
 - [ ] **Step 7: Commit**
 
@@ -389,7 +409,7 @@ fn decode_ogg_bytes(data: &[u8]) -> Result<Vec<f32>> {
     let mut decoder = opus::Decoder::new(48_000, opus::Channels::Mono)
         .context("Creating Opus decoder")?;
 
-    let mut pcm_48k: Vec<f16> = Vec::new();
+    let mut pcm_48k: Vec<f32> = Vec::new();
     let mut buf = [0f32; 5760]; // max Opus frame: 120ms at 48kHz = 5760 samples
 
     while let Some(packet) = reader.read_packet()? {
@@ -1684,7 +1704,7 @@ fn run_diarization(
 
         // Update index too.
         if let Ok(mut idx) = crate::store::index::Index::load(&config.recording_dir) {
-            for entry in idx.entries_mut() {
+            for entry in idx.entries.iter_mut() {
                 if folder.to_string_lossy().ends_with(&entry.folder) {
                     entry.speaker_count = Some(speaker_count);
                 }
@@ -1812,6 +1832,13 @@ In `src/injected/overlay.h`, inside the `kOverlayJS` raw string, add these varia
 ```javascript
     var diarizing = false;
     var diarizePollTimer = null;
+    var dotEl = null;  // hoisted from createOverlay for diarization state access
+```
+
+Also, in `createOverlay()`, change the local `var dotEl = shadow.getElementById('tfl-dot');` to assign to the hoisted variable:
+
+```javascript
+        dotEl = shadow.getElementById('tfl-dot');
 ```
 
 - [ ] **Step 2: Add a diarization status polling function**
@@ -1846,8 +1873,8 @@ Add this function after `disconnectSSE()`:
     function showDiarizingState() {
         if (!overlayEl) return;
         overlayEl.style.display = '';
-        var dotEl = overlayEl.shadowRoot.getElementById('tfl-dot');
-        var timerEl = overlayEl.shadowRoot.getElementById('tfl-timer');
+        // The shadow root is {mode: 'closed'} so we can't use shadowRoot.
+        // Use the cached references (dotEl, timerEl) from createOverlay's scope.
         if (dotEl) {
             dotEl.style.background = '#f5a623'; // amber
             dotEl.style.animation = 'none';
@@ -1956,6 +1983,8 @@ git commit -m "feat(overlay): diarization processing state + speaker label prefi
 - Modify: `src/config.cc`
 - Modify: `src/tray.h`
 - Modify: `src/tray.cc`
+- Modify: `src/window.h`
+- Modify: `src/window.cc`
 - Modify: `src/main.cc`
 - Modify: `src/sidecar.cc`
 - Test: compile-check only
@@ -2122,7 +2151,55 @@ In `tray_shutdown()`, add:
     g_speaker_id_callback = nullptr;
 ```
 
-- [ ] **Step 5: Wire callback in `main.cc`**
+- [ ] **Step 5: Thread the new callback through `window.h` and `window.cc`**
+
+In `src/window.h`, add the new callback parameter to the `TflWindowDelegate` constructor and a private member to store it. Update the constructor declaration:
+
+```cpp
+    TflWindowDelegate(CefRefPtr<CefBrowserView> browser_view,
+                      const TflConfig& config,
+                      CefRefPtr<TflClient> client = nullptr,
+                      const std::vector<std::string>& themes = {},
+                      std::function<void()> on_restart = nullptr,
+                      AutoRecordCallback on_auto_record = nullptr,
+                      SpeakerIdentificationCallback on_speaker_identification = nullptr);
+```
+
+Add a private member after `AutoRecordCallback on_auto_record_;`:
+
+```cpp
+    SpeakerIdentificationCallback on_speaker_id_;
+```
+
+In `src/window.cc`, update the constructor definition to accept and store the new callback:
+
+```cpp
+TflWindowDelegate::TflWindowDelegate(CefRefPtr<CefBrowserView> browser_view,
+                                     const TflConfig& config,
+                                     CefRefPtr<TflClient> client,
+                                     const std::vector<std::string>& themes,
+                                     std::function<void()> on_restart,
+                                     AutoRecordCallback on_auto_record,
+                                     SpeakerIdentificationCallback on_speaker_identification)
+    : browser_view_(browser_view), config_(config), client_(client),
+      themes_(themes), on_restart_(std::move(on_restart)),
+      on_auto_record_(std::move(on_auto_record)),
+      on_speaker_id_(std::move(on_speaker_identification)) {}
+```
+
+In `OnWindowCreated`, update the `tray_init` call to pass the new callback:
+
+```cpp
+        tray_init(browser, window, config_, themes_,
+            [cl](const std::string& theme_name) {
+                if (cl) cl->ApplyTheme(theme_name);
+            },
+            restart_cb,
+            on_auto_record_,
+            on_speaker_id_);
+```
+
+- [ ] **Step 6: Wire callback in `main.cc`**
 
 Update the `CefWindow::CreateTopLevelWindow` call to add the speaker identification callback. After the existing `on_auto_record` lambda, add:
 
@@ -2165,7 +2242,7 @@ The full `CreateTopLevelWindow` call becomes:
             }));
 ```
 
-- [ ] **Step 6: Pass `TFL_SPEAKER_IDENTIFICATION` env var to sidecar in `sidecar.cc`**
+- [ ] **Step 7: Pass `TFL_SPEAKER_IDENTIFICATION` env var to sidecar in `sidecar.cc`**
 
 In `src/sidecar.cc`, in `sidecar_start`, in the child process block (before `execl`), add:
 
@@ -2177,15 +2254,15 @@ In `src/sidecar.cc`, in `sidecar_start`, in the child process block (before `exe
 
 Place this right before the `execl` call. The `config` parameter is already available in `sidecar_start(const TflConfig& config)`.
 
-- [ ] **Step 7: Compile-check**
+- [ ] **Step 8: Compile-check**
 
 Run: `cd /home/ekrkaxx/dev/tfl && cmake --build build 2>&1 | tail -10`
 Expected: Compiles (link may fail due to pre-existing CEF issue).
 
-- [ ] **Step 8: Commit**
+- [ ] **Step 9: Commit**
 
 ```bash
-git add src/config.h src/config.cc src/tray.h src/tray.cc src/main.cc src/sidecar.cc
+git add src/config.h src/config.cc src/tray.h src/tray.cc src/window.h src/window.cc src/main.cc src/sidecar.cc
 git commit -m "feat(config): speaker_identification toggle + tray + sidecar env var"
 ```
 
