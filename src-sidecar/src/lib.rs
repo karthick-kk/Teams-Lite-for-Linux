@@ -1,6 +1,7 @@
 pub mod api;
 pub mod asr;
 pub mod audio;
+pub mod diarize;
 pub mod recording;
 pub mod sse;
 pub mod state;
