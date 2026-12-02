@@ -18,12 +18,12 @@ use crate::transcript::TranscriptStore;
 pub async fn transcript_sse(
     store: Arc<TranscriptStore>,
 ) -> impl IntoResponse {
-    // Snapshot: send all existing segments as a single "snapshot" event.
-    let snapshot = store.snapshot();
+    // Atomically snapshot + subscribe to avoid losing a segment added
+    // between the two operations.
+    let (snapshot, rx) = store.snapshot_and_subscribe();
     let snapshot_json = serde_json::to_string(&snapshot).unwrap_or_else(|_| "[]".to_string());
 
     // Live stream: broadcast receiver.
-    let rx = store.subscribe();
     let live_stream = BroadcastStream::new(rx).filter_map(|result| {
         match result {
             Ok(segment) => {

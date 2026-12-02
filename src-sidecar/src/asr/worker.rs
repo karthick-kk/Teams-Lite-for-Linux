@@ -3,6 +3,7 @@
 //! pipeline, runs VAD → Parakeet, and writes transcript segments.
 
 use anyhow::Result;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -27,34 +28,39 @@ pub fn spawn(
         .spawn(move || {
             info!("ASR worker thread started");
 
-            while let Some(chunk) = rx.blocking_recv() {
-                if let Err(e) = process_chunk(
-                    &model,
-                    &mut vad,
-                    &store,
-                    &transcript_path,
-                    &chunk,
-                ) {
-                    error!("ASR worker error: {}", e);
-                }
-            }
-
-            // Flush remaining VAD buffer.
-            match vad.flush() {
-                Ok(segments) => {
-                    for seg in segments {
-                        if let Err(e) = decode_and_store(
-                            &model, &store, &transcript_path, &seg.samples, seg.start, seg.end,
-                        ) {
-                            error!("ASR flush decode error: {}", e);
-                        }
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                while let Some(chunk) = rx.blocking_recv() {
+                    if let Err(e) = process_chunk(
+                        &model,
+                        &mut vad,
+                        &store,
+                        &transcript_path,
+                        &chunk,
+                    ) {
+                        error!("ASR worker error: {}", e);
                     }
                 }
-                Err(e) => {
-                    error!("VAD flush error: {}", e);
-                }
-            }
 
+                // Flush remaining VAD buffer.
+                match vad.flush() {
+                    Ok(segments) => {
+                        for seg in segments {
+                            if let Err(e) = decode_and_store(
+                                &model, &store, &transcript_path, &seg.samples, seg.start, seg.end,
+                            ) {
+                                error!("ASR flush decode error: {}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        error!("VAD flush error: {}", e);
+                    }
+                }
+            }));
+
+            if result.is_err() {
+                error!("ASR worker thread panicked — transcription stopped for this recording");
+            }
             info!("ASR worker thread finished");
         })
         .expect("Failed to spawn ASR worker thread");

@@ -72,6 +72,23 @@ impl TranscriptStore {
         self.segments.lock().unwrap().clone()
     }
 
+    /// Atomically snapshot existing segments and subscribe to live updates.
+    ///
+    /// This closes the race where a segment added between `snapshot()` and
+    /// `subscribe()` would be lost to the new SSE client — neither in the
+    /// snapshot nor broadcast to the not-yet-created receiver.
+    pub fn snapshot_and_subscribe(
+        &self,
+    ) -> (
+        Vec<TranscriptSegment>,
+        broadcast::Receiver<TranscriptSegment>,
+    ) {
+        let segments = self.segments.lock().unwrap();
+        let snapshot = segments.clone();
+        let rx = self.broadcast_tx.subscribe();
+        (snapshot, rx)
+    }
+
     /// Get a clone of the broadcast receiver (for SSE connections).
     pub fn subscribe(&self) -> broadcast::Receiver<TranscriptSegment> {
         self.broadcast_tx.subscribe()
