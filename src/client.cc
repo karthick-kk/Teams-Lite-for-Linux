@@ -5,6 +5,7 @@
 #include "theme.h"
 #include "sidecar.h"
 #include "injected/call-detector.h"
+#include "injected/overlay.h"
 #include "include/cef_app.h"
 #include "include/views/cef_browser_view.h"
 #include <cstdio>
@@ -508,6 +509,11 @@ void TflClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
             frame->ExecuteJavaScript(js, url, 0);
             fprintf(stderr, "[tfl] Custom CSS injected from %s\n", css_path.c_str());
         }
+    }
+
+    // Inject recording overlay (live transcript pill)
+    if (config_.auto_record) {
+        frame->ExecuteJavaScript(kOverlayJS, url, 0);
     }
 }
 
