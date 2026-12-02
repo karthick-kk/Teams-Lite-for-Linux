@@ -3,6 +3,8 @@
 #include "idle.h"
 #include "notifications.h"
 #include "theme.h"
+#include "sidecar.h"
+#include "injected/call-detector.h"
 #include "include/cef_app.h"
 #include "include/views/cef_browser_view.h"
 #include <cstdio>
@@ -162,10 +164,38 @@ public:
 
 static NotificationHandler g_notification_handler;
 
+// Handler for JS->C++ sidecar port requests via cefQuery
+class SidecarPortHandler : public CefMessageRouterBrowserSide::Handler {
+public:
+    bool OnQuery(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int64_t query_id,
+                 const CefString& request,
+                 bool persistent,
+                 CefRefPtr<Callback> callback) override {
+        std::string req = request.ToString();
+
+        if (req.find("\"type\":\"sidecar_port\"") == std::string::npos) {
+            return false;  // not our message
+        }
+
+        int port = sidecar_get_port();
+        if (port > 0) {
+            callback->Success("{\"port\":" + std::to_string(port) + "}");
+        } else {
+            callback->Failure(1, "Sidecar not running");
+        }
+        return true;
+    }
+};
+
+static SidecarPortHandler g_sidecar_port_handler;
+
 TflClient::TflClient(const TflConfig& config) : config_(config) {
     CefMessageRouterConfig router_config;
     message_router_ = CefMessageRouterBrowserSide::Create(router_config);
     message_router_->AddHandler(&g_notification_handler, false);
+    message_router_->AddHandler(&g_sidecar_port_handler, false);
 }
 
 // --- LifeSpan ---
@@ -391,6 +421,11 @@ void TflClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
                 frame->ExecuteJavaScript(hook_js.c_str(), url, 0);
             }
         }
+    }
+
+    // Inject call detector (must run before Teams JS boots)
+    if (config_.auto_record) {
+        frame->ExecuteJavaScript(kCallDetectorJS, url, 0);
     }
 
     // Inject Notification API override to capture rich notification content
