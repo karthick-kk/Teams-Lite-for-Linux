@@ -135,6 +135,11 @@ int main(int argc, char* argv[]) {
                 } else {
                     sidecar_stop();
                 }
+            },
+            [&config](bool enabled) {
+                config.speaker_identification = enabled;
+                fprintf(stderr, "[tfl] Speaker identification: %s\n",
+                        enabled ? "enabled" : "disabled");
             }));
 
     // Start idle-aware presence monitor

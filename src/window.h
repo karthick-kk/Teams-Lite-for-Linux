@@ -20,7 +20,8 @@ public:
                       CefRefPtr<TflClient> client = nullptr,
                       const std::vector<std::string>& themes = {},
                       std::function<void()> on_restart = nullptr,
-                      AutoRecordCallback on_auto_record = nullptr);
+                      AutoRecordCallback on_auto_record = nullptr,
+                      SpeakerIdentificationCallback on_speaker_identification = nullptr);
 
     // CefWindowDelegate
     void OnWindowCreated(CefRefPtr<CefWindow> window) override;
@@ -38,6 +39,7 @@ private:
     std::vector<std::string> themes_;
     std::function<void()> on_restart_;
     AutoRecordCallback on_auto_record_;
+    SpeakerIdentificationCallback on_speaker_identification_;
 
     IMPLEMENT_REFCOUNTING(TflWindowDelegate);
     DISALLOW_COPY_AND_ASSIGN(TflWindowDelegate);

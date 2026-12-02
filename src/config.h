@@ -20,6 +20,7 @@ struct TflConfig {
     bool screen_share_audio = false; // Share system audio during screen share (opt-in; default off to prevent echo)
     bool auto_record = false;              // Auto-record Teams calls
     std::string recording_dir;             // Default: ~/Documents/tfl-recordings (empty = auto)
+    bool speaker_identification = true;  // Post-call speaker diarization (default on)
 };
 
 TflConfig load_config();
@@ -39,5 +40,8 @@ void save_screen_share_audio(const TflConfig& config, bool enabled);
 
 // Save auto-record toggle to config file
 void save_auto_record(const TflConfig& config, bool enabled);
+
+// Save speaker identification toggle to config file
+void save_speaker_identification(const TflConfig& config, bool enabled);
 
 bool acquire_instance_lock(const std::string& config_dir);

@@ -78,6 +78,10 @@ bool sidecar_start(const TflConfig& config) {
         // child inherits the parent environment; the sidecar defaults
         // TFL_RECORDING_DIR to ~/Documents/tfl-recordings on its own.
 
+        // Pass speaker identification setting to sidecar via env var.
+        setenv("TFL_SPEAKER_IDENTIFICATION",
+               config.speaker_identification ? "true" : "false", 1);
+
         // exec the sidecar
         execl(binary.c_str(), "tfl-recorder", (char*)nullptr);
         // execl only returns on error

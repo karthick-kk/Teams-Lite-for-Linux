@@ -17,6 +17,7 @@ static TflConfig g_config;
 static ThemeChangeCallback g_theme_callback;
 static RestartCallback g_restart_callback;
 static AutoRecordCallback g_auto_record_callback;
+static SpeakerIdentificationCallback g_speaker_id_callback;
 
 // Helper to run a lambda on CEF's UI thread
 class CefLambdaTask : public CefTask {
@@ -116,17 +117,34 @@ static void on_auto_record_toggled(GtkCheckMenuItem* item, gpointer) {
     }
 }
 
+static void on_speaker_identification_toggled(GtkCheckMenuItem* item, gpointer) {
+    bool enabled = gtk_check_menu_item_get_active(item);
+    fprintf(stderr, "[tfl] Speaker identification toggled: %s\n", enabled ? "on" : "off");
+
+    g_config.speaker_identification = enabled;
+    save_speaker_identification(g_config, enabled);
+
+    if (g_speaker_id_callback) {
+        SpeakerIdentificationCallback cb = g_speaker_id_callback;
+        CefPostTask(TID_UI, new CefLambdaTask([cb, enabled]() {
+            cb(enabled);
+        }));
+    }
+}
+
 void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
                const TflConfig& config, const std::vector<std::string>& themes,
                ThemeChangeCallback on_theme_change,
                RestartCallback on_restart,
-               AutoRecordCallback on_auto_record) {
+               AutoRecordCallback on_auto_record,
+               SpeakerIdentificationCallback on_speaker_identification) {
     g_browser = browser;
     g_window = window;
     g_config = config;
     g_theme_callback = std::move(on_theme_change);
     g_restart_callback = std::move(on_restart);
     g_auto_record_callback = std::move(on_auto_record);
+    g_speaker_id_callback = std::move(on_speaker_identification);
 
     // Find the source SVG icon
     char exe_path[4096];
@@ -285,6 +303,12 @@ void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
     g_signal_connect(ar_item, "toggled", G_CALLBACK(on_auto_record_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), ar_item);
 
+    // Speaker identification toggle
+    GtkWidget* si_item = gtk_check_menu_item_new_with_label("Speaker identification");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(si_item), config.speaker_identification ? TRUE : FALSE);
+    g_signal_connect(si_item, "toggled", G_CALLBACK(on_speaker_identification_toggled), nullptr);
+    gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), si_item);
+
     // Separator
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), gtk_separator_menu_item_new());
 
@@ -333,5 +357,6 @@ void tray_shutdown() {
     g_theme_callback = nullptr;
     g_restart_callback = nullptr;
     g_auto_record_callback = nullptr;
+    g_speaker_id_callback = nullptr;
     fprintf(stderr, "[tfl] Tray shutdown\n");
 }

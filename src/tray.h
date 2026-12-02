@@ -16,12 +16,16 @@ using RestartCallback = std::function<void()>;
 // Callback type for auto-record toggle (start/stop sidecar)
 using AutoRecordCallback = std::function<void(bool enabled)>;
 
+// Callback type for speaker identification toggle
+using SpeakerIdentificationCallback = std::function<void(bool enabled)>;
+
 // Initialize the system tray icon
 void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
                const TflConfig& config, const std::vector<std::string>& themes,
                ThemeChangeCallback on_theme_change,
                RestartCallback on_restart,
-               AutoRecordCallback on_auto_record);
+               AutoRecordCallback on_auto_record,
+               SpeakerIdentificationCallback on_speaker_identification);
 
 // Update the tray tooltip text
 void tray_set_tooltip(const std::string& text);

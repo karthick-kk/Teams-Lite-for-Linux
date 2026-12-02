@@ -56,6 +56,7 @@ static void parse_config_file(const std::string& path, TflConfig& cfg) {
         else if (key == "screen_share_audio") cfg.screen_share_audio = (val == "true" || val == "1");
         else if (key == "auto_record") cfg.auto_record = (val == "true" || val == "1");
         else if (key == "recording_dir") cfg.recording_dir = val;
+        else if (key == "speaker_identification") cfg.speaker_identification = (val == "true" || val == "1");
     }
 }
 
@@ -140,6 +141,9 @@ TflConfig load_config() {
     }
     if (const char* v = std::getenv("TFL_RECORDING_DIR")) {
         cfg.recording_dir = v;
+    }
+    if (const char* v = std::getenv("TFL_SPEAKER_IDENTIFICATION")) {
+        cfg.speaker_identification = (std::string(v) == "true" || std::string(v) == "1");
     }
     if (cfg.recording_dir.empty()) {
         cfg.recording_dir = home_dir + "/Documents/tfl-recordings";
@@ -306,6 +310,48 @@ void save_auto_record(const TflConfig& config, bool enabled) {
     }
     if (!found) {
         out << "\nauto_record = " << (enabled ? "true" : "false") << "\n";
+    }
+
+    std::string tmp = config_path + ".tmp";
+    std::ofstream file(tmp);
+    if (file.is_open()) {
+        file << out.str();
+        file.close();
+        std::filesystem::rename(tmp, config_path);
+    }
+}
+
+void save_speaker_identification(const TflConfig& config, bool enabled) {
+    std::string config_path = config.config_dir + "/config";
+    std::string content;
+
+    std::ifstream in(config_path);
+    if (in.is_open()) {
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        content = ss.str();
+        in.close();
+    }
+
+    bool found = false;
+    std::istringstream stream(content);
+    std::ostringstream out;
+    std::string line;
+    while (std::getline(stream, line)) {
+        std::string trimmed = trim(line);
+        std::string key = trimmed.substr(0, trimmed.find('='));
+        if (key == "speaker_identification") {
+            out << "speaker_identification = " << (enabled ? "true" : "false") << "\n";
+            found = true;
+        } else if (trimmed.rfind("# speaker_identification", 0) == 0) {
+            out << "speaker_identification = " << (enabled ? "true" : "false") << "\n";
+            found = true;
+        } else {
+            out << line << "\n";
+        }
+    }
+    if (!found) {
+        out << "\nspeaker_identification = " << (enabled ? "true" : "false") << "\n";
     }
 
     std::string tmp = config_path + ".tmp";
