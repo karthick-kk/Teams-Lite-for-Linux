@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
@@ -15,7 +15,7 @@ use crate::transcript::TranscriptStore;
 /// Spawn the transcription worker thread.
 /// Returns the sender for feeding 48kHz mixed audio chunks.
 pub fn spawn(
-    model: ParakeetModel,
+    model: Arc<Mutex<ParakeetModel>>,
     mut vad: VadProcessor,
     store: Arc<TranscriptStore>,
     transcript_path: PathBuf,
@@ -40,13 +40,18 @@ pub fn spawn(
             }
 
             // Flush remaining VAD buffer.
-            if let Ok(segments) = vad.flush() {
-                for seg in segments {
-                    if let Err(e) = decode_and_store(
-                        &model, &store, &transcript_path, &seg.samples, seg.start, seg.end,
-                    ) {
-                        error!("ASR flush decode error: {}", e);
+            match vad.flush() {
+                Ok(segments) => {
+                    for seg in segments {
+                        if let Err(e) = decode_and_store(
+                            &model, &store, &transcript_path, &seg.samples, seg.start, seg.end,
+                        ) {
+                            error!("ASR flush decode error: {}", e);
+                        }
                     }
+                }
+                Err(e) => {
+                    error!("VAD flush error: {}", e);
                 }
             }
 
@@ -59,7 +64,7 @@ pub fn spawn(
 
 /// Process one audio chunk: VAD → decode speech segments → store.
 fn process_chunk(
-    model: &ParakeetModel,
+    model: &Arc<Mutex<ParakeetModel>>,
     vad: &mut VadProcessor,
     store: &TranscriptStore,
     transcript_path: &std::path::Path,
@@ -78,19 +83,21 @@ fn process_chunk(
 
 /// Decode a speech segment with Parakeet and store the transcript.
 fn decode_and_store(
-    model: &ParakeetModel,
+    model: &Arc<Mutex<ParakeetModel>>,
     store: &TranscriptStore,
     transcript_path: &std::path::Path,
     samples: &[f32],
     start: f32,
     end: f32,
 ) -> Result<()> {
+    let model = model.lock().unwrap();
     let asr_segments = model.transcribe(samples, 16000)?;
 
     for asr_seg in asr_segments {
-        // Adjust timestamps from VAD-relative to recording-relative.
+        // Adjust timestamps from VAD-relative to recording-relative, and clamp
+        // to the VAD segment's own end bound so a decode can't overshoot it.
         let abs_start = start + asr_seg.start;
-        let abs_end = start + asr_seg.end;
+        let abs_end = (start + asr_seg.end).min(end);
 
         store.add(&asr_seg.text, abs_start, abs_end, transcript_path)?;
         info!(

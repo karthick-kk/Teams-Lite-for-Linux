@@ -15,7 +15,7 @@
 //! Both tests are gated on the Parakeet + Silero models being present locally;
 //! they skip (not fail) when the models are not installed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 
 use tfl_recorder::asr::model::ParakeetModel;
@@ -59,8 +59,9 @@ fn vad_model_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Load both models or skip the test. Returns `(model, vad_path)`.
-fn load_models_or_skip() -> Option<(ParakeetModel, std::path::PathBuf)> {
+/// Load both models or skip the test. Returns `(model, vad_path)` where model
+/// is wrapped in `Arc<Mutex<>>` to match `worker::spawn`'s signature.
+fn load_models_or_skip() -> Option<(Arc<Mutex<ParakeetModel>>, std::path::PathBuf)> {
     let vad_path = vad_model_path()?;
     let model_dir = parakeet_dir()?;
     let model = match ParakeetModel::load(&model_dir) {
@@ -70,7 +71,7 @@ fn load_models_or_skip() -> Option<(ParakeetModel, std::path::PathBuf)> {
             return None;
         }
     };
-    Some((model, vad_path))
+    Some((Arc::new(Mutex::new(model)), vad_path))
 }
 
 #[test]

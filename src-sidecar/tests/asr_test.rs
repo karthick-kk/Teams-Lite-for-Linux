@@ -105,16 +105,21 @@ fn test_vad_speech_produces_segment() {
         }
     };
 
-    // Build a speech-like signal: 2s of a 200Hz sine at 48kHz, normalized to
-    // [-0.9, 0.9]. Silero reliably flags a sustained tone as speech. We wrap
-    // it in leading/trailing silence so the VAD sees a clear start/end.
+    // Build a speech-like signal: 2s of a 200Hz sine at 48kHz with a 5Hz
+    // amplitude-modulation envelope, normalized to [-0.9, 0.9]. Silero does not
+    // reliably flag a pure sustained tone as speech, but the AM envelope
+    // (which mimics the syllabic rhythm of speech) is reliably detected. We
+    // wrap it in leading/trailing silence so the VAD sees a clear start/end.
     let sr = 48000usize;
     let dur_s = 2.0f32;
     let n = (sr as f32 * dur_s) as usize;
     let freq = 200.0f32;
+    let am = 5.0f32;
     let mut speech: Vec<f32> = (0..n)
         .map(|i| {
-            0.9 * (2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32)).sin()
+            let t = i as f32 / sr as f32;
+            0.9 * (2.0 * std::f32::consts::PI * freq * t).sin()
+                * (0.5 + 0.5 * (2.0 * std::f32::consts::PI * am * t).sin())
         })
         .collect();
 
