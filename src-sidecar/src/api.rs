@@ -138,7 +138,11 @@ async fn record_start(
         };
 
         let (session, warnings) =
-            RecordingSession::start(&title, &config, asr_sender).map_err(|e| {
+            RecordingSession::start(&title, &config, started_at, asr_sender).map_err(|e| {
+                // If start failed after the ASR worker was spawned, clear the
+                // transcript store so the SSE endpoint doesn't serve a stale
+                // store for a recording that never started.
+                *state_clone.transcript_store.lock().unwrap() = None;
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             })?;
 

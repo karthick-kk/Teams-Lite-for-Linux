@@ -58,13 +58,18 @@ impl RecordingSession {
     /// Creates the meeting folder, launches capture (mic + system audio),
     /// and spawns the processing thread. Returns the session plus any capture
     /// warnings (e.g. microphone unavailable).
+    ///
+    /// `started_at` is passed in by the caller so that the ASR worker's
+    /// transcript path (computed before this call) and the session's own
+    /// folder use the exact same timestamp — avoiding a minute-boundary race
+    /// that would send `transcripts.json` to a ghost folder.
     pub fn start(
         title: &str,
         config: &SidecarConfig,
+        started_at: chrono::DateTime<chrono::Utc>,
         asr_sender: Option<mpsc::UnboundedSender<Vec<f32>>>,
     ) -> Result<(Self, Vec<String>)> {
         let meeting_id = format!("meeting-{}", uuid::Uuid::new_v4());
-        let started_at = Utc::now();
         let folder = paths::meeting_folder(&config.recording_dir, title, started_at);
         std::fs::create_dir_all(&folder)?;
         let checkpoints_dir = paths::checkpoints_dir(&folder);
