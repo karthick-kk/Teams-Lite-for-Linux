@@ -24,11 +24,15 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 
 # Phase 2+ deps — listed now so cargo resolves once
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "blocking"] }
 
 # ASR (Phase 2)
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["download-binaries", "half", "std", "ndarray"] }
 ndarray = "0.16"
+# Silero VAD — default features embed the model (static-model) and pull a second
+# resampler (audio_resampler); we load the model from disk and resample ourselves.
+silero-rs = { git = "https://github.com/emotechlab/silero-rs", package = "silero", default-features = false }
+rubato = "0.16"
 
 # Audio (Phase 1)
 cpal = "0.15"
@@ -38,6 +42,6 @@ ogg = "0.9"
 opus = "0.3"
 
 [dev-dependencies]
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", features = ["json", "blocking"] }
 tokio-test = "0.4"
 tempfile = "3"
