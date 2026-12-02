@@ -50,6 +50,10 @@ inline const char* kOverlayJS = R"JS(
 
     function createOverlay() {
         if (overlayEl && document.body.contains(overlayEl)) return;
+        if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+        disconnectSSE();
+        recording = false;          // let the next status poll re-show + reconnect
+        overlayEl = null;
 
         overlayEl = document.createElement('div');
         overlayEl.id = 'tfl-overlay';
@@ -222,6 +226,10 @@ inline const char* kOverlayJS = R"JS(
         line.appendChild(ts);
         line.appendChild(txt);
         transcriptEl.appendChild(line);
+        // Soft cap: keep at most 200 lines to bound DOM node growth.
+        while (transcriptEl.childNodes.length > 200) {
+            transcriptEl.removeChild(transcriptEl.firstChild);
+        }
         transcriptEl.scrollTop = transcriptEl.scrollHeight;
     }
 
