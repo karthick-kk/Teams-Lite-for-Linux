@@ -1,5 +1,7 @@
 use tfl_recorder::api;
+use tfl_recorder::asr::model::ParakeetModel;
 use tfl_recorder::state::{AppState, SidecarConfig};
+use tracing::info;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -8,7 +10,35 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let config = SidecarConfig::default();
-    let app_state = AppState::new(config);
+    let state = AppState::new(config.clone());
+
+    // Load ASR models in background (don't block startup). Parakeet load is
+    // heavy CPU/IO work and may take seconds; the sidecar must stay responsive
+    // so the C++ host can bind to the port immediately. `models_ready` flips
+    // to true once the model is loaded, and `record_start` checks it before
+    // spawning the ASR worker.
+    {
+        let state = state.clone();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || {
+            let model_dir = std::path::Path::new(&config.asr_models_dir);
+            info!("Loading Parakeet model from {}", model_dir.display());
+
+            match ParakeetModel::load(model_dir) {
+                Ok(model) => {
+                    info!("Parakeet model loaded successfully");
+                    *state.asr_model.lock().unwrap() =
+                        Some(std::sync::Arc::new(std::sync::Mutex::new(model)));
+                    state
+                        .models_ready
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => {
+                    tracing::warn!("Parakeet model load failed (ASR disabled): {}", e);
+                }
+            }
+        });
+    }
 
     // Bind to OS-assigned port on loopback only
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -17,8 +47,8 @@ async fn main() -> anyhow::Result<()> {
     // Print port for parent process to read
     println!("PORT={}", addr.port());
 
-    let app = api::router(app_state);
-    tracing::info!("tfl-recorder listening on {}", addr);
+    let app = api::router(state);
+    info!("tfl-recorder listening on {}", addr);
 
     axum::serve(listener, app).await?;
     Ok(())

@@ -35,7 +35,7 @@ async fn test_record_status_when_not_recording() {
     let tmp = tempfile::TempDir::new().unwrap();
     let config = SidecarConfig {
         recording_dir: tmp.path().to_str().unwrap().to_string(),
-        sample_rate: 48000,
+        ..Default::default()
     };
     let state = AppState::new(config);
     let app = api::router(state);
@@ -61,7 +61,7 @@ async fn test_record_start_without_title_uses_default() {
     let tmp = tempfile::TempDir::new().unwrap();
     let config = SidecarConfig {
         recording_dir: tmp.path().to_str().unwrap().to_string(),
-        sample_rate: 48000,
+        ..Default::default()
     };
     let state = AppState::new(config);
     let app = api::router(state);
@@ -108,7 +108,7 @@ async fn test_list_recordings_empty() {
     let tmp = tempfile::TempDir::new().unwrap();
     let config = SidecarConfig {
         recording_dir: tmp.path().to_str().unwrap().to_string(),
-        sample_rate: 48000,
+        ..Default::default()
     };
     let state = AppState::new(config);
     let app = tfl_recorder::api::router(state);
@@ -167,7 +167,7 @@ async fn test_get_recording_by_id() {
 
     let config = SidecarConfig {
         recording_dir: root.to_str().unwrap().to_string(),
-        sample_rate: 48000,
+        ..Default::default()
     };
     let state = AppState::new(config);
     let app = tfl_recorder::api::router(state);

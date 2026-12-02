@@ -43,6 +43,13 @@ pub struct RecordingSession {
     pipeline_handle: Option<std::thread::JoinHandle<Result<()>>>,
     /// Sender used to signal the pipeline thread to drain and finish.
     stop_sender: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<()>>>>,
+    /// Sender for feeding mixed audio to the ASR worker (None if ASR disabled).
+    ///
+    /// Held by the session so the channel stays open for the recording's
+    /// lifetime; dropping the session (on stop) disconnects it and ends the
+    /// ASR worker thread. The pipeline thread holds its own clone.
+    #[allow(dead_code)]
+    asr_sender: Option<mpsc::UnboundedSender<Vec<f32>>>,
 }
 
 impl RecordingSession {
@@ -51,7 +58,11 @@ impl RecordingSession {
     /// Creates the meeting folder, launches capture (mic + system audio),
     /// and spawns the processing thread. Returns the session plus any capture
     /// warnings (e.g. microphone unavailable).
-    pub fn start(title: &str, config: &SidecarConfig) -> Result<(Self, Vec<String>)> {
+    pub fn start(
+        title: &str,
+        config: &SidecarConfig,
+        asr_sender: Option<mpsc::UnboundedSender<Vec<f32>>>,
+    ) -> Result<(Self, Vec<String>)> {
         let meeting_id = format!("meeting-{}", uuid::Uuid::new_v4());
         let started_at = Utc::now();
         let folder = paths::meeting_folder(&config.recording_dir, title, started_at);
@@ -72,6 +83,7 @@ impl RecordingSession {
         let checkpoints_clone = checkpoints_dir.clone();
         let recording_path_clone = recording_path.clone();
         let folder_clone = folder.clone();
+        let asr_sender_clone = asr_sender.clone();
 
         let pipeline_handle = std::thread::Builder::new()
             .name("audio-pipeline".to_string())
@@ -83,6 +95,7 @@ impl RecordingSession {
                     checkpoints_clone,
                     recording_path_clone,
                     folder_clone,
+                    asr_sender_clone,
                 )
             })
             .ok();
@@ -97,6 +110,7 @@ impl RecordingSession {
                 capture,
                 pipeline_handle,
                 stop_sender,
+                asr_sender,
             },
             warnings,
         ))
@@ -111,6 +125,7 @@ impl RecordingSession {
         checkpoints_dir: PathBuf,
         recording_path: PathBuf,
         folder_clone: PathBuf,
+        asr_sender: Option<mpsc::UnboundedSender<Vec<f32>>>,
     ) -> Result<()> {
         let mut mixer = AudioMixer::new(48_000);
         let mut encoder = OggEncoder::new(48_000, 32_000)?;
@@ -151,6 +166,11 @@ impl RecordingSession {
                 let mic_chunk: Vec<f32> = mic_buf.drain(..take.min(mic_buf.len())).collect();
                 let sys_chunk: Vec<f32> = sys_buf.drain(..take.min(sys_buf.len())).collect();
                 let mixed = mixer.mix(&mic_chunk, &sys_chunk);
+
+                // Tap mixed audio to the ASR worker.
+                if let Some(ref asr_tx) = asr_sender {
+                    let _ = asr_tx.send(mixed.clone());
+                }
 
                 // Encode each complete 960-sample frame.
                 for frame in mixed.chunks(FRAME_SIZE) {

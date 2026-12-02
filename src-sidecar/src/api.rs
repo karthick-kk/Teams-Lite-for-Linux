@@ -7,6 +7,7 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
@@ -15,10 +16,14 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
 
+use crate::asr::vad::{ensure_vad_model, VadProcessor};
+use crate::asr::worker;
 use crate::recording::RecordingSession;
 use crate::state::AppState;
 use crate::store::index;
 use crate::store::metadata::{self, Metadata, RecordingStatus};
+use crate::store::paths;
+use crate::transcript::TranscriptStore;
 
 /// Request body for `POST /record/start`.
 #[derive(Deserialize)]
@@ -35,15 +40,35 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/record/status", get(record_status))
         .route("/recordings", get(list_recordings))
         .route("/recordings/{id}", get(get_recording).delete(delete_recording))
+        .route("/transcript", get(transcript_sse_handler))
         .with_state(state)
+}
+
+/// SSE handler for `GET /transcript`.
+///
+/// If a recording is live and has a transcript store, streams the snapshot
+/// then live `segment` events. Returns 204 No Content when no recording is
+/// active so clients can distinguish "no transcript yet" from an error.
+async fn transcript_sse_handler(
+    State(state): State<Arc<AppState>>,
+) -> axum::response::Response {
+    let store = state.transcript_store.lock().unwrap().clone();
+    match store {
+        Some(store) => crate::sse::transcript_sse(store).await.into_response(),
+        None => axum::response::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    }
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let recording = state.recording.lock().unwrap().is_some();
+    let models_ready = state.is_models_ready();
     Json(json!({
         "status": "ok",
         "recording": recording,
-        "models_ready": false // Phase 2 will set this based on Parakeet load
+        "models_ready": models_ready,
     }))
 }
 
@@ -68,8 +93,52 @@ async fn record_start(
     let state_clone = state.clone();
 
     let result = spawn_blocking(move || {
+        // Prepare the ASR worker *before* starting the session, so the mixed
+        // audio tap can be wired into the pipeline thread immediately. The ASR
+        // sender is passed into `RecordingSession::start`, which hands it to
+        // the pipeline thread.
+        //
+        // We compute the meeting folder here (mirrors `start`'s logic) so the
+        // transcript path is known before the session exists.
+        let started_at = chrono::Utc::now();
+        let folder = paths::meeting_folder(&config.recording_dir, &title, started_at);
+
+        let asr_sender = if state_clone.is_models_ready() {
+            let transcript_path = Path::new(&folder).join("transcripts.json");
+            let store = Arc::new(TranscriptStore::new(64));
+            *state_clone.transcript_store.lock().unwrap() = Some(store.clone());
+
+            // Clone the shared model Arc rather than taking it by value — the
+            // worker shares the model across recordings.
+            let model_guard = state_clone.asr_model.lock().unwrap();
+            if let Some(ref model) = *model_guard {
+                let model = model.clone();
+                drop(model_guard); // release before potentially slow VAD init
+                match ensure_vad_model(&std::path::PathBuf::from(&config.model_cache_dir)) {
+                    Ok(vad_path) => match VadProcessor::new(&vad_path) {
+                        Ok(vad) => {
+                            let tx = worker::spawn(model, vad, store, transcript_path);
+                            Some(tx)
+                        }
+                        Err(e) => {
+                            tracing::warn!("VAD init failed, ASR disabled: {}", e);
+                            None
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!("VAD model unavailable, ASR disabled: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let (session, warnings) =
-            RecordingSession::start(&title, &config).map_err(|e| {
+            RecordingSession::start(&title, &config, asr_sender).map_err(|e| {
                 (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
             })?;
 
@@ -128,6 +197,11 @@ async fn record_stop(
             .stop(&config)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
+        // The session was dropped (and with it the asr_sender, which ends the
+        // ASR worker thread). Clear the transcript store so the SSE endpoint
+        // returns 204 while idle. The persisted transcripts.json remains on disk.
+        *state_clone.transcript_store.lock().unwrap() = None;
+
         Ok::<_, (StatusCode, String)>(json!({
             "meeting_id": meeting_id,
             "folder": folder.to_string_lossy(),
@@ -185,10 +259,19 @@ async fn get_recording(
         let meta = metadata::Metadata::read(&meta_path)
             .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?;
 
-        // Transcript is empty in Phase 1
+        // Read the persisted transcript. `TranscriptStore::load` returns
+        // Ok(vec![]) for a missing/corrupt file, so Phase 1 recordings without
+        // a transcript degrade to an empty array.
+        let transcript = TranscriptStore::load(
+            &std::path::PathBuf::from(&root)
+                .join(&entry.folder)
+                .join("transcripts.json"),
+        )
+        .unwrap_or_default();
+
         Ok::<_, (StatusCode, String)>(json!({
             "metadata": meta,
-            "transcript": [],
+            "transcript": transcript,
         }))
     })
     .await

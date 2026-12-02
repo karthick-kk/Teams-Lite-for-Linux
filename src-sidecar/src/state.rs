@@ -1,5 +1,8 @@
 use std::sync::{Arc, Mutex};
 
+use crate::asr::model::ParakeetModel;
+use crate::transcript::TranscriptStore;
+
 /// Global application state shared across axum handlers.
 ///
 /// `recording` holds the live [`RecordingSession`] (if any) behind a
@@ -11,23 +14,48 @@ pub struct AppState {
     pub recording: Mutex<Option<crate::recording::RecordingSession>>,
     /// Sidecar configuration loaded at startup.
     pub config: SidecarConfig,
+    /// Loaded Parakeet model (None if not loaded / unavailable).
+    ///
+    /// The model is wrapped in `Arc<Mutex<ParakeetModel>>` so the ASR worker
+    /// thread can share it across recordings instead of consuming it by value
+    /// (`ort::Session` is not `Clone`).
+    pub asr_model: Mutex<Option<Arc<Mutex<ParakeetModel>>>>,
+    /// Whether models are loaded and ready.
+    pub models_ready: std::sync::atomic::AtomicBool,
+    /// Transcript store for the current recording (None when idle).
+    pub transcript_store: Mutex<Option<Arc<TranscriptStore>>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SidecarConfig {
     pub recording_dir: String,
     pub sample_rate: u32,
+    /// Directory containing the Parakeet model files.
+    /// Default: ~/.local/share/com.meetily.ai/models/parakeet/parakeet-tdt-0.6b-v3-int8
+    pub asr_models_dir: String,
+    /// Directory for caching downloaded models (e.g. silero_vad.onnx).
+    /// Default: ~/.cache/tfl/models
+    pub model_cache_dir: String,
 }
 
 impl Default for SidecarConfig {
     fn default() -> Self {
-        let dir = std::env::var("TFL_RECORDING_DIR").unwrap_or_else(|_| {
-            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            format!("{}/Documents/tfl-recordings", home)
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        let recording_dir = std::env::var("TFL_RECORDING_DIR")
+            .unwrap_or_else(|_| format!("{}/Documents/tfl-recordings", home));
+        let asr_models_dir = std::env::var("TFL_ASR_MODELS_DIR").unwrap_or_else(|_| {
+            format!(
+                "{}/.local/share/com.meetily.ai/models/parakeet/parakeet-tdt-0.6b-v3-int8",
+                home
+            )
         });
+        let model_cache_dir = std::env::var("TFL_MODEL_CACHE_DIR")
+            .unwrap_or_else(|_| format!("{}/.cache/tfl/models", home));
         Self {
-            recording_dir: dir,
+            recording_dir,
             sample_rate: 48000,
+            asr_models_dir,
+            model_cache_dir,
         }
     }
 }
@@ -37,6 +65,13 @@ impl AppState {
         Arc::new(Self {
             recording: Mutex::new(None),
             config,
+            asr_model: Mutex::new(None),
+            models_ready: std::sync::atomic::AtomicBool::new(false),
+            transcript_store: Mutex::new(None),
         })
+    }
+
+    pub fn is_models_ready(&self) -> bool {
+        self.models_ready.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
