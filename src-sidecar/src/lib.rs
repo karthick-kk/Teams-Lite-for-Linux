@@ -1,4 +1,5 @@
 pub mod api;
+pub mod asr;
 pub mod audio;
 pub mod recording;
 pub mod state;
