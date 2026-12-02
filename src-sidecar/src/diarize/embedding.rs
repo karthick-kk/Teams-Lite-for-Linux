@@ -10,13 +10,18 @@
 //! time by inspecting the ONNX graph. The sherpa-onnx source uses:
 //! - Input: `waveform` or `input`, shape `[1, num_samples]` or `[1, 1, num_samples]` f32
 //! - Output: `output` or `embedding`, shape `[1, embedding_dim]` f32
+//!
+//! The input rank is read from the graph at load time and stored on the
+//! struct; `extract_inner` builds a 2D or 3D tensor accordingly.
 
 use anyhow::{anyhow, Context, Result};
 use ndarray::Array2;
+use ndarray::Array3;
 use ort::execution_providers::CPUExecutionProvider;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
-use ort::value::TensorRef;
+use ort::value::Tensor;
+use ort::value::ValueType;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -29,6 +34,8 @@ pub struct EmbeddingExtractor {
     session: Mutex<Session>,
     input_name: String,
     output_name: String,
+    /// Rank of the model's input tensor (2 => `[1, N]`, 3 => `[1, 1, N]`).
+    input_rank: usize,
 }
 
 impl EmbeddingExtractor {
@@ -45,23 +52,32 @@ impl EmbeddingExtractor {
             .commit_from_file(&model_path)
             .with_context(|| format!("Loading embedding model: {}", model_path.display()))?;
 
-        // Read actual input/output names from the ONNX graph.
-        let input_name = session.inputs.first()
-            .map(|i| i.name.clone())
+        // Read actual input/output names and input shape from the ONNX graph.
+        let input = session.inputs.first()
             .ok_or_else(|| anyhow!("Embedding model has no inputs"))?;
+        let input_name = input.name.clone();
+
+        let input_rank = match &input.input_type {
+            ValueType::Tensor { shape, .. } => shape.len(),
+            _ => return Err(anyhow!("Embedding model input is not a tensor")),
+        };
+
         let output_name = session.outputs.first()
             .map(|o| o.name.clone())
             .ok_or_else(|| anyhow!("Embedding model has no outputs"))?;
 
         tracing::info!(
-            "Embedding model loaded: input='{}', output='{}'",
-            input_name, output_name
+            "Embedding model loaded: input='{}' (rank {}), output='{}'",
+            input_name,
+            input_rank,
+            output_name
         );
 
         Ok(Self {
             session: Mutex::new(session),
             input_name,
             output_name,
+            input_rank,
         })
     }
 
@@ -82,15 +98,28 @@ impl EmbeddingExtractor {
     fn extract_inner(&self, samples: &[f32]) -> Result<Vec<f32>> {
         let mut session = self.session.lock().unwrap();
 
-        // Input shape: [1, num_samples]. Some models may expect [1, 1, num_samples].
-        // We try [1, N] first; if the model expects a different shape, the ort
-        // API will return an error at runtime — the implementer should verify
-        // the actual input dimensions and adjust if needed.
-        let input = Array2::from_shape_vec((1, samples.len()), samples.to_vec())?;
-
-        let ort_inputs = ort::inputs![
-            &self.input_name => TensorRef::from_array_view(&input)?,
-        ];
+        let ort_inputs = match self.input_rank {
+            // Input shape: [1, num_samples].
+            2 => {
+                let input = Array2::from_shape_vec((1, samples.len()), samples.to_vec())?;
+                ort::inputs![
+                    &self.input_name => Tensor::from_array(input)?,
+                ]
+            }
+            // Input shape: [1, 1, num_samples].
+            3 => {
+                let input = Array3::from_shape_vec((1, 1, samples.len()), samples.to_vec())?;
+                ort::inputs![
+                    &self.input_name => Tensor::from_array(input)?,
+                ]
+            }
+            rank => {
+                return Err(anyhow!(
+                    "Unsupported embedding model input rank {} (expected 2 or 3)",
+                    rank
+                ));
+            }
+        };
 
         let outputs = session.run(ort_inputs)?;
 
@@ -99,15 +128,17 @@ impl EmbeddingExtractor {
 
         let embedding: Vec<f32> = data.to_vec();
 
-        // L2-normalize the embedding.
-        let norm: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized: Vec<f32> = if norm > 0.0 {
-            embedding.iter().map(|x| x / norm).collect()
-        } else {
-            embedding
-        };
+        Ok(l2_normalize(&embedding))
+    }
+}
 
-        Ok(normalized)
+/// L2-normalize a vector. A zero-norm vector is returned unchanged.
+fn l2_normalize(v: &[f32]) -> Vec<f32> {
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        v.iter().map(|x| x / norm).collect()
+    } else {
+        v.to_vec()
     }
 }
 
@@ -129,5 +160,23 @@ mod tests {
         let mut padded = vec![0.0; MIN_SAMPLES];
         padded[..short.len()].copy_from_slice(&short);
         assert_eq!(padded.len(), MIN_SAMPLES);
+    }
+
+    #[test]
+    fn test_l2_normalize_makes_unit_vector() {
+        // (3, 4) has norm 5.
+        let v = vec![3.0f32, 4.0];
+        let n = l2_normalize(&v);
+        assert!((n[0] - 0.6).abs() < 1e-6);
+        assert!((n[1] - 0.8).abs() < 1e-6);
+
+        let norm: f32 = n.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_l2_normalize_zero_vector_unchanged() {
+        let v = vec![0.0f32, 0.0, 0.0];
+        assert_eq!(l2_normalize(&v), v);
     }
 }
