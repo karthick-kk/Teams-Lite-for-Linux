@@ -23,7 +23,6 @@ pub struct TranscriptSegment {
 pub struct TranscriptStore {
     segments: Mutex<Vec<TranscriptSegment>>,
     broadcast_tx: broadcast::Sender<TranscriptSegment>,
-    next_id: Mutex<usize>,
 }
 
 impl TranscriptStore {
@@ -32,20 +31,21 @@ impl TranscriptStore {
         Self {
             segments: Mutex::new(Vec::new()),
             broadcast_tx,
-            next_id: Mutex::new(0),
         }
     }
 
     /// Add a segment. Assigns an ID, stores in memory, broadcasts to SSE clients,
     /// and appends to the transcript file.
+    ///
+    /// The single `segments` mutex is held for the entire operation so that ID
+    /// assignment, the in-memory push, and the read-modify-write to
+    /// `transcripts.json` are serialized across concurrent `add` calls (preventing
+    /// a segment from reaching memory+broadcast but never persisting due to a
+    /// read-modify-write race).
     pub fn add(&self, text: &str, start: f32, end: f32, transcript_path: &Path) -> Result<()> {
-        let id = {
-            let mut next = self.next_id.lock().unwrap();
-            let id = *next;
-            *next += 1;
-            id
-        };
+        let mut segments = self.segments.lock().unwrap();
 
+        let id = segments.len();
         let segment = TranscriptSegment {
             id,
             text: text.to_string(),
@@ -56,13 +56,13 @@ impl TranscriptStore {
         };
 
         // Store in memory.
-        self.segments.lock().unwrap().push(segment.clone());
+        segments.push(segment.clone());
 
         // Broadcast to SSE clients (ignore send error — no clients connected).
         let _ = self.broadcast_tx.send(segment.clone());
 
-        // Append to transcripts.json (read-modify-write, atomic).
-        self.persist_append(&segment, transcript_path)?;
+        // Persist while still holding the lock so file updates stay serialized.
+        self.persist_append_locked(&segment, transcript_path)?;
 
         Ok(())
     }
@@ -78,10 +78,17 @@ impl TranscriptStore {
     }
 
     /// Persist a segment to transcripts.json. Reads existing, appends, writes atomic.
-    fn persist_append(&self, segment: &TranscriptSegment, path: &Path) -> Result<()> {
+    ///
+    /// Caller must hold the `segments` mutex.
+    ///
+    /// If the file already exists but cannot be parsed, an error is returned
+    /// rather than silently replacing its contents — this prevents a corrupt file
+    /// from being overwritten with `[]` plus the new segment, which would destroy
+    /// all previously persisted segments.
+    fn persist_append_locked(&self, segment: &TranscriptSegment, path: &Path) -> Result<()> {
         let mut segments: Vec<TranscriptSegment> = if path.exists() {
             let content = std::fs::read_to_string(path)?;
-            serde_json::from_str(&content).unwrap_or_default()
+            serde_json::from_str(&content)?
         } else {
             Vec::new()
         };

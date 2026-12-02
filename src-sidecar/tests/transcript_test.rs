@@ -51,3 +51,20 @@ fn test_subscribe_receives_segments() {
 
     std::fs::remove_file(&tmp).ok();
 }
+
+#[test]
+fn test_corrupt_transcript_is_not_destroyed() {
+    let tmp = std::env::temp_dir().join("tfl-transcript-corrupt-test.json");
+    std::fs::write(&tmp, "{ this is not valid json").unwrap();
+
+    let store = TranscriptStore::new(16);
+    // A corrupt existing file must error out rather than be silently replaced.
+    let result = store.add("New segment", 0.0, 1.0, &tmp);
+    assert!(result.is_err(), "add must error when the transcript is corrupt");
+
+    // The corrupt file's contents must be preserved (not rewritten to `[]` + segment).
+    let content = std::fs::read_to_string(&tmp).unwrap();
+    assert_eq!(content, "{ this is not valid json");
+
+    std::fs::remove_file(&tmp).ok();
+}
