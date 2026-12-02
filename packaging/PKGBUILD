@@ -1,6 +1,6 @@
 # Maintainer: tfl <tfl@dev.tfl>
 pkgname=tfl
-pkgver=0.1.0
+pkgver=1.8.0
 pkgrel=1
 pkgdesc="Teams Lite for Linux — unofficial Microsoft Teams client (native C++/CEF)"
 arch=('x86_64')
@@ -9,8 +9,9 @@ license=('MIT')
 depends=('gtk3' 'libayatana-appindicator' 'libnotify' 'nss' 'alsa-lib'
          'libxkbcommon' 'libxrandr' 'libxcomposite' 'libxdamage'
          'libxfixes' 'libxrender' 'libxext' 'libxi' 'libxtst'
-         'libcups' 'at-spi2-core' 'pango' 'dbus')
-makedepends=('cmake' 'pkg-config' 'curl' 'patchelf')
+         'libcups' 'at-spi2-core' 'pango' 'dbus'
+         'libpulse' 'opus')
+makedepends=('cmake' 'pkg-config' 'curl' 'patchelf' 'rust')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/karthick-kk/Teams-Lite-for-Linux/archive/v${pkgver}.tar.gz")
 sha256sums=('SKIP')
 
@@ -25,6 +26,9 @@ prepare() {
 
 build() {
     cd "${srcdir}/${pkgname}-${pkgver}"
+    # Build Rust sidecar
+    cd src-sidecar && cargo build --release --locked && cd ..
+    # Build C++ application
     mkdir -p build && cd build
     cmake .. -DCMAKE_BUILD_TYPE=Release -DCEF_ROOT="${_cef_dir}"
     make -j$(nproc)
@@ -36,6 +40,7 @@ package() {
 
     # Binary and CEF libs
     install -Dm755 build/tfl "${pkgdir}/usr/lib/tfl/tfl"
+    install -Dm755 "${srcdir}/${pkgname}-${pkgver}/src-sidecar/target/release/tfl-recorder" "${pkgdir}/usr/lib/tfl/tfl-recorder"
 
     for lib in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1; do
         install -Dm755 "${_cef_dir}/Release/${lib}" "${pkgdir}/usr/lib/tfl/${lib}"

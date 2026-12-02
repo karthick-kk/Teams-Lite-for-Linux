@@ -7,7 +7,10 @@
 #include "injected/call-detector.h"
 #include "injected/overlay.h"
 #include "injected/history.h"
+#include "injected/settings.h"
 #include "include/cef_app.h"
+#include "include/cef_urlrequest.h"
+#include "include/cef_parser.h"
 #include "include/views/cef_browser_view.h"
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +21,7 @@
 #include <sys/wait.h>
 #include <filesystem>
 #include "include/wrapper/cef_message_router.h"
+#include "injected/sidecar-ipc.h"
 
 // Extract hostname from URL (e.g. "https://foo.bar.com/path?q=1" -> "foo.bar.com")
 static std::string get_hostname(const std::string& url) {
@@ -193,11 +197,185 @@ public:
 
 static SidecarPortHandler g_sidecar_port_handler;
 
+// --- Sidecar proxy: bridges page JS → sidecar HTTP via CefURLRequest ---
+//
+// Teams' meta-tag CSP blocks page-level fetch()/EventSource to 127.0.0.1.
+// cefQuery is an IPC channel — CSP cannot touch it — so all sidecar HTTP
+// from injected JS flows through this handler instead.
+//
+// JS calls:  window.cefQuery({request: JSON.stringify({
+//                type: "sidecar_proxy", method: "GET"|"POST"|"DELETE",
+//                path: "/record/status", body: "..."  // optional, for POST
+//            })})
+// Reply:     callback->Success(JSON.stringify({status: 200, body: <raw JSON>}))
+
+// One-shot URL request client that accumulates the response body and
+// delivers it back to the cefQuery callback.  CefURLRequest callbacks fire
+// on the same thread that called Create() (browser-process UI thread per
+// CEF docs), so we can invoke the callback directly.
+class SidecarProxyRequestClient : public CefURLRequestClient {
+public:
+    SidecarProxyRequestClient(
+        CefRefPtr<CefMessageRouterBrowserSide::Callback> callback)
+        : callback_(callback) {}
+
+    void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
+        int status = 0;
+        auto resp = request->GetResponse();
+        if (resp) status = resp->GetStatus();
+
+        // Build reply JSON: {"status":N,"body":<raw-sidecar-json-or-string>}
+        // If the sidecar body is valid JSON, embed it directly; otherwise
+        // wrap as a JSON string so the JS side always gets .body as data.
+        std::string body = body_;
+        std::string reply;
+        if (!body.empty()) {
+            auto parsed = CefParseJSON(body, JSON_PARSER_RFC);
+            if (parsed) {
+                // Body is valid JSON — embed directly
+                reply = "{\"status\":" + std::to_string(status) +
+                        ",\"body\":" + body + "}";
+            } else {
+                // Not valid JSON — escape and wrap as string
+                reply = "{\"status\":" + std::to_string(status) +
+                        ",\"body\":" + escape_json_string(body) + "}";
+            }
+        } else {
+            reply = "{\"status\":" + std::to_string(status) +
+                    ",\"body\":null}";
+        }
+        callback_->Success(reply);
+        callback_ = nullptr;  // release
+    }
+
+    void OnUploadProgress(CefRefPtr<CefURLRequest> request,
+                          int64_t current, int64_t total) override {}
+
+    void OnDownloadProgress(CefRefPtr<CefURLRequest> request,
+                            int64_t current, int64_t total) override {}
+
+    void OnDownloadData(CefRefPtr<CefURLRequest> request,
+                        const void* data, size_t data_length) override {
+        body_.append(static_cast<const char*>(data), data_length);
+    }
+
+    bool GetAuthCredentials(bool isProxy, const CefString& host,
+                            int port, const CefString& realm,
+                            const CefString& scheme,
+                            CefRefPtr<CefAuthCallback> callback) override {
+        return false;  // no auth needed for localhost
+    }
+
+private:
+    // Minimal JSON string escaper (no external dependency)
+    static std::string escape_json_string(const std::string& s) {
+        std::string out = "\"";
+        for (char c : s) {
+            switch (c) {
+                case '"':  out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n";  break;
+                case '\r': out += "\\r";  break;
+                case '\t': out += "\\t";  break;
+                default:
+                    if ((unsigned char)c < 0x20) {
+                        char buf[8];
+                        snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)c);
+                        out += buf;
+                    } else {
+                        out += c;
+                    }
+            }
+        }
+        out += "\"";
+        return out;
+    }
+
+    CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+    std::string body_;
+
+    IMPLEMENT_REFCOUNTING(SidecarProxyRequestClient);
+    DISALLOW_COPY_AND_ASSIGN(SidecarProxyRequestClient);
+};
+
+// cefQuery handler: parses the sidecar_proxy request, builds a CefURLRequest,
+// and dispatches it to the sidecar on 127.0.0.1.
+class SidecarProxyHandler : public CefMessageRouterBrowserSide::Handler {
+public:
+    bool OnQuery(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int64_t query_id,
+                 const CefString& request,
+                 bool persistent,
+                 CefRefPtr<Callback> callback) override {
+        std::string req = request.ToString();
+
+        if (req.find("\"type\":\"sidecar_proxy\"") == std::string::npos)
+            return false;  // not our message
+
+        int port = sidecar_get_port();
+        if (port <= 0) {
+            callback->Failure(2, "Sidecar not running");
+            return true;
+        }
+
+        // Parse the JSON request manually with CefParseJSON
+        auto root = CefParseJSON(req, JSON_PARSER_RFC);
+        if (!root || root->GetType() != VTYPE_DICTIONARY) {
+            callback->Failure(3, "Invalid proxy request JSON");
+            return true;
+        }
+        auto dict = root->GetDictionary();
+        std::string method = dict->GetString("method").ToString();
+        std::string path = dict->GetString("path").ToString();
+        CefString body_str = dict->GetString("body");
+
+        if (method.empty()) method = "GET";
+        if (path.empty()) {
+            callback->Failure(4, "Missing path");
+            return true;
+        }
+
+        std::string url = "http://127.0.0.1:" + std::to_string(port) + path;
+
+        // Build the CefRequest
+        auto cef_req = CefRequest::Create();
+        cef_req->SetURL(url);
+        cef_req->SetMethod(method);
+
+        // POST body
+        if (method == "POST" || method == "PUT") {
+            std::string body = body_str.ToString();
+            if (!body.empty()) {
+                cef_req->SetHeaderByName("Content-Type", "application/json", true);
+                auto post_data = CefPostData::Create();
+                auto elem = CefPostDataElement::Create();
+                elem->SetToBytes(body.size(), body.c_str());
+                post_data->AddElement(elem);
+                cef_req->SetPostData(post_data);
+            }
+        }
+
+        // Create and start the URL request.  OnQuery runs on the browser UI
+        // thread, and CefURLRequestClient callbacks fire on the same thread
+        // that called Create(), so callback->Success() in OnRequestComplete
+        // is safe (no cross-thread hop needed).
+        auto client = new SidecarProxyRequestClient(callback);
+        CefURLRequest::Create(cef_req, client, nullptr);
+
+        fprintf(stderr, "[tfl] sidecar_proxy: %s %s\n", method.c_str(), url.c_str());
+        return true;
+    }
+};
+
+static SidecarProxyHandler g_sidecar_proxy_handler;
+
 TflClient::TflClient(const TflConfig& config) : config_(config) {
     CefMessageRouterConfig router_config;
     message_router_ = CefMessageRouterBrowserSide::Create(router_config);
     message_router_->AddHandler(&g_notification_handler, false);
     message_router_->AddHandler(&g_sidecar_port_handler, false);
+    message_router_->AddHandler(&g_sidecar_proxy_handler, false);
 }
 
 // --- LifeSpan ---
@@ -425,6 +603,9 @@ void TflClient::OnLoadStart(CefRefPtr<CefBrowser> browser,
         }
     }
 
+    // Inject sidecar IPC helper (must run before any script that calls it)
+    frame->ExecuteJavaScript(kSidecarIPCJS, url, 0);
+
     // Inject call detector (must run before Teams JS boots)
     if (config_.auto_record) {
         frame->ExecuteJavaScript(kCallDetectorJS, url, 0);
@@ -512,6 +693,9 @@ void TflClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
         }
     }
 
+    // Inject sidecar IPC helper (before overlay/history)
+    frame->ExecuteJavaScript(kSidecarIPCJS, url, 0);
+
     // Inject recording overlay (live transcript pill)
     if (config_.auto_record) {
         frame->ExecuteJavaScript(kOverlayJS, url, 0);
@@ -519,6 +703,9 @@ void TflClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
 
     // Inject recording history dialog (always available; opens from tray menu)
     frame->ExecuteJavaScript(kHistoryJS, url, 0);
+
+    // Inject settings dialog (always available; opens from pill gear button)
+    frame->ExecuteJavaScript(kSettingsJS, url, 0);
 }
 
 // --- Display ---
@@ -571,6 +758,32 @@ bool TflClient::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
     open_url_external(url);
     fprintf(stderr, "[tfl] External link opened: %s\n", url.c_str());
     return true;  // cancel navigation in CEF
+}
+
+bool TflClient::OnResourceResponse(CefRefPtr<CefBrowser> browser,
+                                   CefRefPtr<CefFrame> frame,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefResponse> response) {
+    if (!frame || !frame->IsMain()) return false;
+
+    std::string url = request->GetURL().ToString();
+    if (!is_teams_domain(url)) return false;
+
+    // Strip the Content-Security-Policy header from Teams document responses.
+    // Teams ships a strict connect-src that blocks fetch() to 127.0.0.1,
+    // which our injected overlay/call-detector JS needs to reach the local
+    // recording sidecar.  Removing the header from the main-document
+    // response is safe: it only affects the in-app JS we inject, not any
+    // Teams functionality that relies on CSP for its own security.
+    if (response) {
+        CefString csp = response->GetHeaderByName("Content-Security-Policy");
+        if (!csp.empty()) {
+            response->SetHeaderByName("Content-Security-Policy", "", true);
+            fprintf(stderr, "[tfl] CSP stripped from Teams response: %s\n",
+                    url.c_str());
+        }
+    }
+    return false;  // proceed normally
 }
 
 bool TflClient::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
@@ -686,6 +899,31 @@ void TflClient::InjectJS(const char* js) {
             frame->ExecuteJavaScript(js, frame->GetURL(), 0);
         }
     }
+}
+
+void TflClient::InjectRecordingJS() {
+    if (browsers_.empty()) return;
+    auto browser = browsers_.front();
+    auto frame = browser->GetMainFrame();
+    if (!frame || !frame->IsValid()) return;
+
+    std::string url = frame->GetURL().ToString();
+    // Only inject on Teams pages
+    auto is_teams = [](const std::string& u) {
+        return u.find("teams.microsoft.com") != std::string::npos ||
+               u.find("teams.cloud.microsoft") != std::string::npos;
+    };
+    if (!is_teams(url)) return;
+
+    // Call detector must run before Teams JS; if the page already loaded,
+    // injecting it late means we might miss the RTCPeerConnection hook, but
+    // it's better than not injecting at all.
+    frame->ExecuteJavaScript(kSidecarIPCJS, url, 0);
+    frame->ExecuteJavaScript(kCallDetectorJS, url, 0);
+    frame->ExecuteJavaScript(kOverlayJS, url, 0);
+    frame->ExecuteJavaScript(kHistoryJS, url, 0);
+    frame->ExecuteJavaScript(kSettingsJS, url, 0);
+    fprintf(stderr, "[tfl] Recording JS injected (auto-record toggled on)\n");
 }
 
 // --- Keyboard ---

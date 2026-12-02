@@ -5,6 +5,9 @@
 //
 // Call start = first RTCPeerConnection transitions connecting → connected.
 // Call end = all connections disconnected/closed, debounced 30s.
+//
+// All sidecar HTTP goes through window.__tflSidecar (cefQuery IPC bridge),
+// bypassing Teams' meta-tag CSP connect-src block on 127.0.0.1.
 inline const char* kCallDetectorJS = R"JS(
 /**
  * TFL Call Detector — hooks RTCPeerConnection to detect Teams calls.
@@ -17,49 +20,11 @@ inline const char* kCallDetectorJS = R"JS(
     if (window.__tflCallDetector) return;
     window.__tflCallDetector = true;
 
-    const CALL_END_DEBOUNCE_MS = 30000;
+    const CALL_END_DEBOUNCE_MS = 10000;
     var connections = new Map(); // pc → {state, hasConnected}
     var inCall = false;
     var callEndTimer = null;
-    var sidecarPort = null;
-
-    // Get sidecar port via cefQuery.
-    function getPort() {
-        return new Promise(function(resolve) {
-            if (sidecarPort) { resolve(sidecarPort); return; }
-            if (!window.cefQuery) { resolve(null); return; }
-            window.cefQuery({
-                request: '{"type":"sidecar_port"}',
-                onSuccess: function(response) {
-                    try {
-                        var data = JSON.parse(response);
-                        sidecarPort = data.port;
-                        resolve(sidecarPort);
-                    } catch(e) {
-                        console.error('[tfl] Bad sidecar port response:', e);
-                        resolve(null);
-                    }
-                },
-                onFailure: function(code, msg) {
-                    console.error('[tfl] sidecar_port query failed:', code, msg);
-                    resolve(null);
-                }
-            });
-        });
-    }
-
-    function postToSidecar(path, body) {
-        getPort().then(function(port) {
-            if (!port) return;
-            fetch('http://127.0.0.1:' + port + path, {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: body ? JSON.stringify(body) : undefined,
-            }).catch(function(e) {
-                console.error('[tfl] Sidecar request failed:', path, e);
-            });
-        });
-    }
+    var callWatchdog = null;
 
     function startCall() {
         if (inCall) return;
@@ -67,20 +32,47 @@ inline const char* kCallDetectorJS = R"JS(
         if (callEndTimer) { clearTimeout(callEndTimer); callEndTimer = null; }
         var title = document.title || 'Meeting';
         console.log('[tfl] Call started:', title);
-        postToSidecar('/record/start', {title: title});
+        // Watchdog: Teams sometimes keeps a PC warm after the meeting ends
+        // (instant-rejoin), so connectionstate may never leave 'connected'.
+        // If no tracked PC has any live track, the meeting is over — stop.
+        if (callWatchdog) clearInterval(callWatchdog);
+        callWatchdog = setInterval(watchCall, 10000);
+        if (window.__tflSidecar) {
+            window.__tflSidecar('POST', '/record/start', {title: title})
+                .catch(function(e) { console.error('[tfl] record/start failed:', e); });
+        }
     }
 
     function endCall() {
         if (!inCall) return;
         inCall = false;
+        if (callWatchdog) { clearInterval(callWatchdog); callWatchdog = null; }
         console.log('[tfl] Call ended');
-        if (!sidecarPort) return;
-        var url = 'http://127.0.0.1:' + sidecarPort + '/record/stop';
-        // sendBeacon survives page unload; fetch with keepalive is a fallback.
-        if (navigator.sendBeacon) {
-            navigator.sendBeacon(url);
-        } else {
-            fetch(url, {method: 'POST', keepalive: true}).catch(function(){});
+        if (window.__tflSidecar) {
+            window.__tflSidecar('POST', '/record/stop')
+                .catch(function(e) { console.error('[tfl] record/stop failed:', e); });
+        }
+    }
+
+    function watchCall() {
+        if (!inCall) return;
+        var anyLive = false;
+        connections.forEach(function(info, pc) {
+            try {
+                var st = pc.connectionState;
+                if (st !== 'connected' && st !== 'connecting') return;
+                var tracks = [];
+                try { pc.getReceivers().forEach(function(r) { if (r.track) tracks.push(r.track); }); } catch(e) {}
+                try { pc.getSenders().forEach(function(s) { if (s.track) tracks.push(s.track); }); } catch(e) {}
+                if (tracks.some(function(t) { return t.readyState !== 'ended'; })) {
+                    anyLive = true;
+                }
+            } catch(e) {}
+        });
+        if (!anyLive) {
+            console.log('[tfl] Watchdog: no live media tracks — stopping recording');
+            if (callEndTimer) { clearTimeout(callEndTimer); callEndTimer = null; }
+            endCall();
         }
     }
 

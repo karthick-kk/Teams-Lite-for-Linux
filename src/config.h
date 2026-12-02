@@ -19,6 +19,7 @@ struct TflConfig {
     bool vaapi = true;               // VAAPI hardware video decode (disable to troubleshoot screen share)
     bool screen_share_audio = false; // Share system audio during screen share (opt-in; default off to prevent echo)
     bool auto_record = false;              // Auto-record Teams calls
+    bool auto_record_consent_seen = false;  // Has the user accepted the recording consent dialog?
     std::string recording_dir;             // Default: ~/Documents/tfl-recordings (empty = auto)
     bool speaker_identification = true;  // Post-call speaker diarization (default on)
     std::string llm_endpoint;             // OpenAI-compatible base URL (empty = summarize disabled)
@@ -43,6 +44,9 @@ void save_screen_share_audio(const TflConfig& config, bool enabled);
 
 // Save auto-record toggle to config file
 void save_auto_record(const TflConfig& config, bool enabled);
+
+// Save auto-record consent-seen flag to config file
+void save_consent_seen(const TflConfig& config, bool seen);
 
 // Save speaker identification toggle to config file
 void save_speaker_identification(const TflConfig& config, bool enabled);

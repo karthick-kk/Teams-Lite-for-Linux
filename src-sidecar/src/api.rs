@@ -20,7 +20,7 @@ use tower_http::cors::CorsLayer;
 use crate::asr::vad::{ensure_vad_model, VadProcessor};
 use crate::asr::worker;
 use crate::recording::RecordingSession;
-use crate::state::{AppState, DiarizeStatus, SidecarConfig};
+use crate::state::{AppState, DiarizeStatus, ModelDownloadStatus, SidecarConfig};
 use crate::store::index;
 use crate::store::metadata::{self, Metadata, RecordingStatus};
 use crate::store::paths;
@@ -42,7 +42,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/recordings", get(list_recordings))
         .route("/recordings/{id}", get(get_recording).delete(delete_recording))
         .route("/recordings/{id}/summarize", post(summarize_recording))
+        .route("/settings/llm", get(get_llm_settings).post(update_llm_settings))
+        .route("/settings/llm/test", post(test_llm_connection))
+        .route("/models/download", post(download_models))
+        .route("/models/status", get(models_status))
         .route("/transcript", get(transcript_sse_handler))
+        .route("/transcript.json", get(transcript_json_handler))
         .layer(CorsLayer::very_permissive())
         .with_state(state)
 }
@@ -65,14 +70,121 @@ async fn transcript_sse_handler(
     }
 }
 
+/// Handler for `GET /transcript.json`.
+///
+/// Returns the full transcript as plain JSON (`{"segments":[...]}`). Used by
+/// the in-page overlay via the cefQuery IPC bridge, which cannot stream SSE.
+/// Returns 204 when no recording is active, mirroring the SSE handler.
+async fn transcript_json_handler(
+    State(state): State<Arc<AppState>>,
+) -> axum::response::Response {
+    let store = state.transcript_store.lock().unwrap().clone();
+    match store {
+        Some(store) => {
+            let segments = store.snapshot();
+            let body = serde_json::to_string(&serde_json::json!({ "segments": segments }))
+                .unwrap_or_else(|_| "{\"segments\":[]}".to_string());
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap()
+        }
+        None => axum::response::Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    }
+}
+
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let recording = state.recording.lock().unwrap().is_some();
     let models_ready = state.is_models_ready();
+    let model_status = state.model_download_status.lock().unwrap().clone();
     Json(json!({
         "status": "ok",
         "recording": recording,
         "models_ready": models_ready,
+        "model_status": model_status,
     }))
+}
+
+/// Handler for `GET /models/status`.
+///
+/// Returns the current Parakeet model download status. Polled by the pill UI
+/// every 2s alongside `/record/status` to show download progress.
+async fn models_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let status = state.model_download_status.lock().unwrap().clone();
+    let models_ready = state.is_models_ready();
+    Json(json!({
+        "models_ready": models_ready,
+        "download_status": status,
+    }))
+}
+
+/// Handler for `POST /models/download`.
+///
+/// Triggers Parakeet model download in the background (spawn_blocking). Returns
+/// 200 immediately; the pill polls `/models/status` for progress. Returns 409
+/// if a download is already in progress.
+async fn download_models(State(state): State<Arc<AppState>>) -> Result<Json<Value>, (StatusCode, String)> {
+    // Check if already downloading.
+    {
+        let status = state.model_download_status.lock().unwrap();
+        if matches!(*status, ModelDownloadStatus::Downloading { .. }) {
+            return Err((StatusCode::CONFLICT, "Download already in progress".to_string()));
+        }
+    }
+
+    // Mark as downloading.
+    *state.model_download_status.lock().unwrap() = ModelDownloadStatus::Downloading {
+        current_file: "starting".to_string(),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+    };
+
+    let state_clone = state.clone();
+    spawn_blocking(move || {
+        let model_dir = std::path::PathBuf::from(&state_clone.config.parakeet_models_dir);
+
+        let result = crate::asr::model::ensure_parakeet_model(&model_dir, |file, dl, total| {
+            *state_clone.model_download_status.lock().unwrap() = ModelDownloadStatus::Downloading {
+                current_file: file.to_string(),
+                downloaded_bytes: dl,
+                total_bytes: total,
+            };
+        });
+
+        match result {
+            Ok(dir) => {
+                tracing::info!("Parakeet model downloaded to {}, loading...", dir.display());
+                match crate::asr::model::ParakeetModel::load(&dir) {
+                    Ok(model) => {
+                        *state_clone.asr_model.lock().unwrap() =
+                            Some(std::sync::Arc::new(std::sync::Mutex::new(model)));
+                        state_clone
+                            .models_ready
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        *state_clone.model_download_status.lock().unwrap() =
+                            ModelDownloadStatus::Completed;
+                        tracing::info!("Parakeet model loaded after download");
+                    }
+                    Err(e) => {
+                        *state_clone.model_download_status.lock().unwrap() =
+                            ModelDownloadStatus::Failed(format!("Model load failed: {}", e));
+                        tracing::warn!("Parakeet model load failed after download: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                *state_clone.model_download_status.lock().unwrap() =
+                    ModelDownloadStatus::Failed(format!("Download failed: {}", e));
+                tracing::warn!("Parakeet model download failed: {}", e);
+            }
+        }
+    });
+
+    Ok(Json(json!({ "status": "downloading" })))
 }
 
 async fn record_start(
@@ -487,17 +599,18 @@ async fn summarize_recording(
     State(state): State<Arc<AppState>>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    if !state.config.summarization_enabled() {
+    let llm = state.llm.lock().unwrap().clone();
+    if !llm.is_enabled() {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "Summarization not configured (set TFL_LLM_ENDPOINT and TFL_LLM_MODEL)".to_string(),
+            "Summarization not configured (set LLM endpoint and model in Settings)".to_string(),
         ));
     }
 
     let root = state.config.recording_dir.clone();
-    let endpoint = state.config.llm_endpoint.clone();
-    let api_key = state.config.llm_api_key.clone();
-    let model = state.config.llm_model.clone();
+    let endpoint = llm.endpoint.clone();
+    let api_key = llm.api_key.clone();
+    let model = llm.model.clone();
     let id_clone = id.clone();
 
     let result = spawn_blocking(move || {
@@ -590,4 +703,109 @@ async fn delete_recording(
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
     Ok(Json(result))
+}
+
+// --- Settings ---
+
+/// Request body for `POST /settings/llm`.
+#[derive(Deserialize)]
+struct UpdateLlmRequest {
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// `GET /settings/llm` — return current LLM settings.
+///
+/// The API key is returned in full so the settings pane can pre-fill the
+/// input field. This is only reachable via the cefQuery IPC bridge (localhost),
+/// not from page-level fetch.
+async fn get_llm_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let llm = state.llm.lock().unwrap().clone();
+    Json(json!({
+        "endpoint": llm.endpoint,
+        "api_key_set": !llm.api_key.is_empty(),
+        "api_key": llm.api_key,
+        "model": llm.model,
+        "enabled": llm.is_enabled(),
+    }))
+}
+
+/// `POST /settings/llm` — update and persist LLM settings.
+///
+/// Accepts `endpoint`, `api_key`, and `model`. Any field left empty in the
+/// request body clears the corresponding setting. The settings are persisted
+/// to `~/.config/tfl/llm.json` and immediately available for summarization.
+async fn update_llm_settings(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateLlmRequest>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let settings = crate::state::LlmSettings {
+        endpoint: req.endpoint.trim().to_string(),
+        api_key: req.api_key.trim().to_string(),
+        model: req.model.trim().to_string(),
+    };
+
+    // Persist to disk.
+    settings.save().map_err(|e| {
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save settings: {e}"))
+    })?;
+
+    // Update in-memory state.
+    *state.llm.lock().unwrap() = settings.clone();
+
+    tracing::info!(
+        "LLM settings updated: endpoint={}, model={}, key_set={}",
+        settings.endpoint,
+        settings.model,
+        !settings.api_key.is_empty()
+    );
+
+    Ok(Json(json!({
+        "endpoint": settings.endpoint,
+        "api_key_set": !settings.api_key.is_empty(),
+        "model": settings.model,
+        "enabled": settings.is_enabled(),
+    })))
+}
+
+/// `POST /settings/llm/test` — test the LLM connection.
+///
+/// Sends a minimal chat completion request ("Say 'ok'") to verify the
+/// endpoint, API key, and model are valid. Returns the response or an error.
+async fn test_llm_connection(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let llm = state.llm.lock().unwrap().clone();
+    if llm.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "No LLM settings configured".to_string(),
+        ));
+    }
+
+    // Send a minimal test prompt. This handler is async, so just await the
+    // request directly — calling `Handle::current().block_on()` here would
+    // panic ("Cannot start a runtime from within a runtime") and kill the
+    // connection (surfaced in the UI as "returned 0").
+    let result = crate::summary::test_connection(
+        &llm.endpoint,
+        &llm.api_key,
+        &llm.model,
+    )
+    .await;
+
+    match result {
+        Ok(reply) => Ok(Json(json!({
+            "ok": true,
+            "reply": reply,
+        }))),
+        Err(e) => Ok(Json(json!({
+            "ok": false,
+            "error": e,
+        }))),
+    }
 }

@@ -8,6 +8,10 @@ pub struct IndexEntry {
     pub meeting_id: String,
     pub title: String,
     pub date: String,        // YYYY-MM-DD
+    /// ISO 8601 timestamp of when recording started (from metadata.json).
+    /// None for entries created before this field was added.
+    #[serde(default)]
+    pub created_at: Option<String>,
     pub folder: String,      // relative path from recording root
     pub duration_seconds: Option<u64>,
     pub has_summary: bool,
@@ -101,6 +105,7 @@ impl Index {
                         meeting_id: meta.meeting_id,
                         title: meta.title,
                         date: date_name.clone(),
+                        created_at: Some(meta.created_at.to_rfc3339()),
                         folder,
                         duration_seconds: meta.duration_seconds,
                         has_summary: meta.has_summary,

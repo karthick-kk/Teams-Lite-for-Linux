@@ -27,13 +27,102 @@ use ort::execution_providers::CPUExecutionProvider;
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::TensorRef;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+/// HuggingFace repository base for the Parakeet TDT int8 ONNX export.
+const PARAKEET_HF_BASE: &str =
+    "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main";
+
+/// The 4 model artifacts (filename, known size in bytes for progress display).
+const PARAKEET_FILES: &[(&str, u64)] = &[
+    ("encoder-model.int8.onnx", 652_183_999),
+    ("decoder_joint-model.int8.onnx", 18_202_004),
+    ("nemo128.onnx", 139_764),
+    ("vocab.txt", 93_939),
+];
+
+/// Check whether all 4 Parakeet model artifacts exist in `model_dir`.
+pub fn parakeet_files_exist(model_dir: &Path) -> bool {
+    PARAKEET_FILES
+        .iter()
+        .all(|(name, _)| model_dir.join(name).exists())
+}
+
+/// Download the Parakeet TDT model files if not already present.
+///
+/// Downloads to `model_dir` (created if needed). Each file is written to a
+/// `.tmp` suffix first, then atomically renamed — a killed process won't leave
+/// a truncated file that passes the `exists()` check on next launch.
+///
+/// `progress` is called before each file download with the filename, the
+/// accumulated bytes downloaded so far, and the total bytes across all files.
+pub fn ensure_parakeet_model<F>(
+    model_dir: &Path,
+    mut progress: F,
+) -> Result<PathBuf>
+where
+    F: FnMut(&str, u64, u64),
+{
+    if parakeet_files_exist(model_dir) {
+        return Ok(model_dir.to_path_buf());
+    }
+
+    std::fs::create_dir_all(model_dir)
+        .with_context(|| format!("Creating model dir: {}", model_dir.display()))?;
+
+    let total_bytes: u64 = PARAKEET_FILES.iter().map(|(_, sz)| *sz).sum();
+    let mut downloaded_bytes: u64 = 0;
+
+    for (filename, known_size) in PARAKEET_FILES {
+        let dest = model_dir.join(filename);
+        if dest.exists() {
+            downloaded_bytes += known_size;
+            continue;
+        }
+
+        let url = format!("{}/{}", PARAKEET_HF_BASE, filename);
+        progress(filename, downloaded_bytes, total_bytes);
+        tracing::info!("Downloading Parakeet model file: {} from {}", filename, url);
+
+        let response = reqwest::blocking::get(&url)
+            .with_context(|| format!("Fetching {}", filename))?;
+        if !response.status().is_success() {
+            return Err(anyhow!(
+                "Download failed for {}: HTTP {}",
+                filename,
+                response.status()
+            ));
+        }
+
+        let bytes = response
+            .bytes()
+            .with_context(|| format!("Reading bytes for {}", filename))?;
+
+        // Atomic write: tmp file → rename. Prevents truncated files from
+        // passing the exists() check if the process is killed mid-download.
+        let tmp = dest.with_extension("tmp");
+        std::fs::write(&tmp, &bytes)
+            .with_context(|| format!("Writing {} to {}", filename, tmp.display()))?;
+        std::fs::rename(&tmp, &dest)
+            .with_context(|| format!("Renaming {} → {}", tmp.display(), dest.display()))?;
+
+        downloaded_bytes += bytes.len() as u64;
+        tracing::info!(
+            "Saved {} ({} bytes) to {}",
+            filename,
+            bytes.len(),
+            dest.display()
+        );
+    }
+
+    progress("done", downloaded_bytes, total_bytes);
+    Ok(model_dir.to_path_buf())
+}
 
 /// TDT decoding constants (from Meetily, verified against NeMo Parakeet TDT spec).
 const SUBSAMPLING_FACTOR: usize = 8;
 const WINDOW_SIZE: f32 = 0.01; // 10ms frames
-#[allow(dead_code)]
 const MAX_TOKENS_PER_STEP: usize = 3;
 /// TDT duration symbols: indices [vocab_size .. vocab_size+5] in the decoder output.
 /// Each maps to a duration of 0,1,2,3,4 subsampling frames.
@@ -63,8 +152,6 @@ pub struct ParakeetModel {
     vocab: Vec<String>,
     blank_idx: i32,
     vocab_size: usize,
-    /// Number of duration symbols appended after the vocab in the decoder output.
-    num_durations: usize,
 }
 
 /// Helper: extract an ort tensor output into an owned ndarray.
@@ -129,9 +216,6 @@ impl ParakeetModel {
         let (vocab, blank_idx) = Self::load_vocab(&vocab_path)?;
 
         let vocab_size = vocab.len();
-        // The decoder output last dim is vocab_size + num_durations.
-        // For Parakeet TDT, there are 5 duration symbols (0-4 frames).
-        let num_durations = TDT_DURATIONS.len();
 
         Ok(Self {
             encoder: Mutex::new(encoder),
@@ -140,7 +224,6 @@ impl ParakeetModel {
             vocab,
             blank_idx,
             vocab_size,
-            num_durations,
         })
     }
 
@@ -229,16 +312,16 @@ impl ParakeetModel {
     /// TDT greedy decode loop. Feeds encoder output through decoder+joint
     /// one frame at a time, emitting tokens + durations.
     ///
-    /// The decoder expects:
-    ///   encoder_outputs: [B, 1024, T']  (one frame at a time: [1, 1024, 1])
-    ///   targets: [B, S]                 (prev token: [1, 1])
-    ///   target_length: [B]              ([1])
-    ///   input_states_1: [2, S, 640]     ([2, 1, 640])
-    ///   input_states_2: [2, S, 640]     ([2, 1, 640])
-    ///
-    /// Output:
-    ///   outputs: [B, S, 1, vocab+num_dur]  → token & duration logits
-    ///   output_states_1/2: [2, S, 640]     → updated RNN states
+    /// Ports Meetily's `decode_sequence`. Key differences from a naive RNN-T
+    /// loop:
+    ///   - `while t < len` (not `for`): TDT models can emit up to
+    ///     MAX_TOKENS_PER_STEP tokens per frame when the predicted duration
+    ///     is 0. The loop stays on the same frame and retries until the model
+    ///     emits a non-zero duration or the token cap is hit.
+    ///   - RNN state is only updated on non-blank tokens (blank resets the
+    ///     prediction context).
+    ///   - No `prev_token` dedup — TDT allows repeated non-blank tokens.
+    ///     Blank is the separator, not token identity.
     fn decode_tdt(
         &self,
         encoded: &ArrayD<f32>,
@@ -254,23 +337,26 @@ impl ParakeetModel {
 
         // Token sequence.
         let mut tokens: Vec<i32> = Vec::new();
-        let mut timestamps: Vec<f32> = Vec::new();
+        let mut timestamps: Vec<usize> = Vec::new();
 
-        // Previous token (blank initially).
-        let mut prev_token = self.blank_idx;
-        let mut current_time = 0.0f32;
+        let mut t = 0usize;
+        let mut emitted_tokens = 0usize;
         let frame_duration = WINDOW_SIZE * SUBSAMPLING_FACTOR as f32; // 0.08s
 
         let mut decoder = self.decoder_joint.lock().unwrap();
 
-        for t in 0..actual_len {
+        while t < actual_len {
             // Slice encoder output for frame t: [1, 1024, 1]
             let frame = encoded.slice(ndarray::s![0..1, .., t..t + 1]);
             let frame = frame.to_owned().into_dyn();
 
+            // The decoder's previous token is the last emitted token, or
+            // blank if nothing has been emitted yet.
+            let target_token = tokens.last().copied().unwrap_or(self.blank_idx);
+
             // Build decoder inputs.
             // Note: decoder expects int32 for targets and target_length.
-            let targets = Array2::<i32>::from_shape_vec((1, 1), vec![prev_token as i32])?;
+            let targets = Array2::<i32>::from_shape_vec((1, 1), vec![target_token])?;
             let target_length = Array1::<i32>::from_vec(vec![1]);
 
             let dec_inputs = ort::inputs![
@@ -286,38 +372,54 @@ impl ParakeetModel {
             // Extract outputs.
             // outputs: [1, 1, 1, vocab+num_dur]
             let outputs = extract_to_array_f32(&dec_outputs["outputs"])?;
-            // output_states: [2, 1, 640]
-            state1 = extract_to_array_f32(&dec_outputs["output_states_1"])?;
-            state2 = extract_to_array_f32(&dec_outputs["output_states_2"])?;
+            let new_state1 = extract_to_array_f32(&dec_outputs["output_states_1"])?;
+            let new_state2 = extract_to_array_f32(&dec_outputs["output_states_2"])?;
 
             // Token logits: [0..vocab_size], duration logits: [vocab_size..vocab_size+num_durations]
             let logits = outputs.view();
-            let token_logits = logits.slice(ndarray::s![0, 0, 0, 0..self.vocab_size]);
-            let duration_logits =
-                logits.slice(ndarray::s![0, 0, 0, self.vocab_size..self.vocab_size + self.num_durations]);
+            let logits_flat = logits
+                .as_slice()
+                .ok_or_else(|| anyhow!("Decoder output is not contiguous"))?;
+            let (token_logits, duration_logits) =
+                logits_flat.split_at(self.vocab_size);
 
-            // Greedy: pick best token and best duration.
-            let (best_token, _) = token_logits
+            // Greedy: pick best token from vocabulary logits.
+            let best_token = token_logits
                 .iter()
                 .enumerate()
                 .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .unwrap_or((self.blank_idx as usize, &0.0));
+                .map(|(idx, _)| idx as i32)
+                .unwrap_or(self.blank_idx);
 
-            let (best_dur_idx, _) = duration_logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .unwrap_or((0, &0.0));
-
-            let duration = TDT_DURATIONS.get(best_dur_idx).copied().unwrap_or(0);
-
-            if best_token as i32 != self.blank_idx && best_token as i32 != prev_token {
-                tokens.push(best_token as i32);
-                timestamps.push(current_time);
+            // Only update RNN state on non-blank tokens. Blank acts as a
+            // separator — the decoder state should carry the context of the
+            // last real token, not be overwritten by blank-frame state.
+            if best_token != self.blank_idx {
+                state1 = new_state1;
+                state2 = new_state2;
+                tokens.push(best_token);
+                timestamps.push(t);
+                emitted_tokens += 1;
             }
 
-            prev_token = best_token as i32;
-            current_time += frame_duration * (1.0 + duration as f32);
+            // TDT duration: advance by the model's predicted number of frames.
+            let best_dur_idx = duration_logits
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            let mut skip = TDT_DURATIONS.get(best_dur_idx).copied().unwrap_or(1);
+
+            // Ensure forward progress on blank-with-zero-duration, and cap
+            // same-frame emissions to avoid runaway repetition.
+            if skip == 0 && (best_token == self.blank_idx || emitted_tokens >= MAX_TOKENS_PER_STEP) {
+                skip = 1;
+            }
+            if skip > 0 {
+                t += skip;
+                emitted_tokens = 0;
+            }
         }
 
         // Convert tokens to text. SentencePiece word-boundary markers were
@@ -336,8 +438,8 @@ impl ParakeetModel {
 
         // Single segment spanning the whole utterance. VAD already split by
         // speech, so each decode produces one contiguous text block.
-        let start = timestamps.first().copied().unwrap_or(0.0);
-        let end = current_time;
+        let start = timestamps.first().copied().unwrap_or(0) as f32 * frame_duration;
+        let end = timestamps.last().copied().unwrap_or(0) as f32 * frame_duration;
         Ok(vec![AsrSegment { text, start, end }])
     }
 }

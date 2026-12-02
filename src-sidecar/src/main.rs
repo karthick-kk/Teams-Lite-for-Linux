@@ -1,29 +1,48 @@
 use tfl_recorder::api;
-use tfl_recorder::asr::model::ParakeetModel;
+use tfl_recorder::asr::model::{parakeet_files_exist, ParakeetModel};
 use tfl_recorder::diarize::Diarizer;
-use tfl_recorder::state::{AppState, SidecarConfig};
+use tfl_recorder::state::{AppState, ModelDownloadStatus, SidecarConfig};
 use tracing::info;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter("tfl_recorder=debug,info")
         .init();
 
     let config = SidecarConfig::default();
     let state = AppState::new(config.clone());
 
-    // Load ASR models in background (don't block startup). Parakeet load is
-    // heavy CPU/IO work and may take seconds; the sidecar must stay responsive
-    // so the C++ host can bind to the port immediately. `models_ready` flips
-    // to true once the model is loaded, and `record_start` checks it before
-    // spawning the ASR worker.
+    // Load ASR model in background (don't block startup). Resolution order:
+    //   1. Meetily path (config.asr_models_dir) — if user has Meetily installed
+    //   2. TFL's own cache (config.parakeet_models_dir) — if previously downloaded
+    //   3. Not found — leave models_ready=false; user triggers download via pill UI
     {
         let state = state.clone();
         let config = config.clone();
         tokio::task::spawn_blocking(move || {
-            let model_dir = std::path::Path::new(&config.asr_models_dir);
-            info!("Loading Parakeet model from {}", model_dir.display());
+            let meetily_dir = std::path::Path::new(&config.asr_models_dir);
+            let tfl_dir = std::path::Path::new(&config.parakeet_models_dir);
+
+            let model_dir = if parakeet_files_exist(meetily_dir) {
+                info!("Loading Parakeet model from Meetily path: {}", meetily_dir.display());
+                *state.model_download_status.lock().unwrap() = ModelDownloadStatus::NotRequired;
+                meetily_dir
+            } else if parakeet_files_exist(tfl_dir) {
+                info!("Loading Parakeet model from TFL cache: {}", tfl_dir.display());
+                *state.model_download_status.lock().unwrap() = ModelDownloadStatus::NotRequired;
+                tfl_dir
+            } else {
+                tracing::warn!(
+                    "Parakeet model not found. Checked:\n  {}\n  {}\n\
+                     ASR disabled — use the pill download button to install.",
+                    meetily_dir.display(),
+                    tfl_dir.display()
+                );
+                *state.model_download_status.lock().unwrap() = ModelDownloadStatus::NotDownloaded;
+                return;
+            };
 
             match ParakeetModel::load(model_dir) {
                 Ok(model) => {
@@ -36,6 +55,8 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     tracing::warn!("Parakeet model load failed (ASR disabled): {}", e);
+                    *state.model_download_status.lock().unwrap() =
+                        ModelDownloadStatus::Failed(format!("Model load failed: {}", e));
                 }
             }
         });

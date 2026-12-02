@@ -142,6 +142,8 @@ impl RecordingSession {
         // without blocking forever, sleeping briefly when idle to avoid busy
         // looping when no audio is arriving.
         let mut stopped = false;
+        let mut mic_disconnected = false;
+        let mut sys_disconnected = false;
         // stop_rx lives in this scope; shadow it so we can move it into try_recv loop.
         let mut stop_rx = stop_rx;
         while !stopped {
@@ -153,6 +155,7 @@ impl RecordingSession {
                 Err(mpsc::error::TryRecvError::Empty) => false,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     // Producer gone; treat as end of mic stream.
+                    mic_disconnected = true;
                     false
                 }
             };
@@ -162,11 +165,28 @@ impl RecordingSession {
                     true
                 }
                 Err(mpsc::error::TryRecvError::Empty) => false,
-                Err(mpsc::error::TryRecvError::Disconnected) => false,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    sys_disconnected = true;
+                    false
+                }
             };
 
-            // Mix and encode full frames while we have enough samples.
-            while mic_buf.len() >= FRAME_SIZE || sys_buf.len() >= FRAME_SIZE {
+            // Mix and encode full frames. We need enough samples from both
+            // sources to produce a properly mixed frame. Using || (either
+            // source has enough) would encode a frame every time mic OR sys
+            // delivered 960 samples — effectively doubling the output duration
+            // since both sources run at ~48kHz independently.
+            //
+            // If one source has disconnected (e.g. mic unavailable), fall back
+            // to encoding from the surviving source alone, otherwise the
+            // pipeline would hang waiting for data that never arrives.
+            loop {
+                let have_mic = mic_buf.len() >= FRAME_SIZE;
+                let have_sys = sys_buf.len() >= FRAME_SIZE;
+                let both_alive = !mic_disconnected && !sys_disconnected;
+                let can_encode = if both_alive { have_mic && have_sys } else { have_mic || have_sys };
+                if !can_encode { break; }
+
                 let take = mic_buf.len().max(sys_buf.len()).min(FRAME_SIZE);
                 let mic_chunk: Vec<f32> = mic_buf.drain(..take.min(mic_buf.len())).collect();
                 let sys_chunk: Vec<f32> = sys_buf.drain(..take.min(sys_buf.len())).collect();
@@ -261,6 +281,7 @@ impl RecordingSession {
             meeting_id: self.meeting_id.clone(),
             title: meta.title.clone(),
             date: self.started_at.format("%Y-%m-%d").to_string(),
+            created_at: Some(self.started_at.to_rfc3339()),
             folder: folder_rel,
             duration_seconds: Some(duration),
             has_summary: false,

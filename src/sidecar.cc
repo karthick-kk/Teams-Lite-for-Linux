@@ -70,9 +70,20 @@ bool sidecar_start(const TflConfig& config) {
         // Child process
         close(pipefd[0]);  // close read end
 
-        // Redirect stdout to pipe
+        // Redirect stdout to pipe (the parent reads PORT= from it)
         dup2(pipefd[1], STDOUT_FILENO);
         close(pipefd[1]);
+
+        // Redirect stderr to a log file so sidecar logs survive even when
+        // the parent has no terminal (e.g. launched from a .desktop file).
+        // Otherwise tracing writes to stderr, which can itself hit a broken
+        // pipe and spam "Unable to write an event to the Writer".
+        std::string log_path = config.cache_dir + "/tfl-recorder.log";
+        int log_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (log_fd >= 0) {
+            dup2(log_fd, STDERR_FILENO);
+            close(log_fd);
+        }
 
         // NOTE: TflConfig.recording_dir is added in Task 8. Until then the
         // child inherits the parent environment; the sidecar defaults

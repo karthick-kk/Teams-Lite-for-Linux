@@ -71,9 +71,40 @@ static void on_theme_activate(GtkCheckMenuItem* item, gpointer data) {
     }
 }
 
+// Some GTK themes / libayatana-appindicator don't reliably render
+// GtkCheckMenuItem's checkmark, so we encode the active state in the label
+// text itself with a "✓ " prefix. The base label is stored on the widget at
+// creation time; toggling re-applies it with or without the prefix.
+#define TFL_CHECK_PREFIX "✓ "  // U+2713 + space
+
+static GtkWidget* tfl_check_item(const char* base_label, bool active) {
+    GtkWidget* item = gtk_check_menu_item_new_with_label(base_label);
+    g_object_set_data_full(G_OBJECT(item), "tfl-base-label",
+                           g_strdup(base_label), g_free);
+    // Set the real toggle state before any "toggled" handler is connected, so
+    // init doesn't fire callbacks. The label prefix mirrors it visually.
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(item), active ? TRUE : FALSE);
+    if (active) {
+        char buf[128];
+        g_snprintf(buf, sizeof(buf), "%s%s", TFL_CHECK_PREFIX, base_label);
+        gtk_menu_item_set_label(GTK_MENU_ITEM(item), buf);
+    }
+    return item;
+}
+
+static void tfl_update_check_label(GtkMenuItem* item) {
+    const char* base = (const char*)g_object_get_data(G_OBJECT(item), "tfl-base-label");
+    if (!base) return;
+    bool enabled = gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(item));
+    char buf[128];
+    g_snprintf(buf, sizeof(buf), "%s%s", enabled ? TFL_CHECK_PREFIX : "", base);
+    gtk_menu_item_set_label(item, buf);
+}
+
 static void on_vaapi_toggled(GtkCheckMenuItem* item, gpointer) {
     bool enabled = gtk_check_menu_item_get_active(item);
     fprintf(stderr, "[tfl] VAAPI toggled: %s\n", enabled ? "on" : "off");
+    tfl_update_check_label(GTK_MENU_ITEM(item));
 
     g_config.vaapi = enabled;
     save_vaapi(g_config, enabled);
@@ -90,6 +121,7 @@ static void on_vaapi_toggled(GtkCheckMenuItem* item, gpointer) {
 static void on_screen_share_audio_toggled(GtkCheckMenuItem* item, gpointer) {
     bool enabled = gtk_check_menu_item_get_active(item);
     fprintf(stderr, "[tfl] Screen share audio toggled: %s\n", enabled ? "on" : "off");
+    tfl_update_check_label(GTK_MENU_ITEM(item));
 
     g_config.screen_share_audio = enabled;
     save_screen_share_audio(g_config, enabled);
@@ -107,6 +139,48 @@ static void on_auto_record_toggled(GtkCheckMenuItem* item, gpointer) {
     bool enabled = gtk_check_menu_item_get_active(item);
     fprintf(stderr, "[tfl] Auto-record toggled: %s\n", enabled ? "on" : "off");
 
+    // First-time consent dialog: when enabling auto-record and the user has
+    // not yet acknowledged the consent notice, show a modal GTK dialog.
+    // If they decline, revert the toggle and do not enable recording.
+    if (enabled && !g_config.auto_record_consent_seen) {
+        GtkWidget* dialog = gtk_message_dialog_new(
+            nullptr,
+            GTK_DIALOG_MODAL,
+            GTK_MESSAGE_INFO,
+            GTK_BUTTONS_YES_NO,
+            "BlackBox — Call Recording Consent");
+        gtk_message_dialog_format_secondary_text(
+            GTK_MESSAGE_DIALOG(dialog),
+            "Auto-record will capture audio from your Teams calls — including "
+            "all participants — and transcribe it locally on this machine.\n\n"
+            "You are responsible for informing call participants that "
+            "recording is in progress, and for complying with all applicable "
+            "consent and recording laws in your jurisdiction.\n\n"
+            "Do you understand and agree to these terms?");
+        gtk_window_set_title(GTK_WINDOW(dialog), "BlackBox Consent");
+        gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+        gtk_widget_destroy(dialog);
+
+        if (response != GTK_RESPONSE_YES) {
+            // User declined — revert the toggle.
+            g_signal_handlers_block_by_func(item,
+                (gpointer)on_auto_record_toggled, nullptr);
+            gtk_check_menu_item_set_active(item, FALSE);
+            g_signal_handlers_unblock_by_func(item,
+                (gpointer)on_auto_record_toggled, nullptr);
+            tfl_update_check_label(GTK_MENU_ITEM(item));
+            fprintf(stderr, "[tfl] Auto-record consent declined — not enabled\n");
+            return;
+        }
+
+        // Consent accepted — persist the flag so it never shows again.
+        g_config.auto_record_consent_seen = true;
+        save_consent_seen(g_config, true);
+        fprintf(stderr, "[tfl] Auto-record consent accepted\n");
+    }
+
+    tfl_update_check_label(GTK_MENU_ITEM(item));
+
     g_config.auto_record = enabled;
     save_auto_record(g_config, enabled);
 
@@ -121,6 +195,7 @@ static void on_auto_record_toggled(GtkCheckMenuItem* item, gpointer) {
 static void on_speaker_identification_toggled(GtkCheckMenuItem* item, gpointer) {
     bool enabled = gtk_check_menu_item_get_active(item);
     fprintf(stderr, "[tfl] Speaker identification toggled: %s\n", enabled ? "on" : "off");
+    tfl_update_check_label(GTK_MENU_ITEM(item));
 
     g_config.speaker_identification = enabled;
     save_speaker_identification(g_config, enabled);
@@ -296,14 +371,12 @@ void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
     }
 
     // VAAPI toggle
-    GtkWidget* vaapi_item = gtk_check_menu_item_new_with_label("Hardware Video Decode");
-    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(vaapi_item), config.vaapi ? TRUE : FALSE);
+    GtkWidget* vaapi_item = tfl_check_item("Hardware Video Decode", config.vaapi);
     g_signal_connect(vaapi_item, "toggled", G_CALLBACK(on_vaapi_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), vaapi_item);
 
     // Screen share audio toggle
-    GtkWidget* ssa_item = gtk_check_menu_item_new_with_label("Screen Share Audio");
-    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ssa_item), config.screen_share_audio ? TRUE : FALSE);
+    GtkWidget* ssa_item = tfl_check_item("Screen Share Audio", config.screen_share_audio);
     g_signal_connect(ssa_item, "toggled", G_CALLBACK(on_screen_share_audio_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), ssa_item);
 
@@ -311,14 +384,12 @@ void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), gtk_separator_menu_item_new());
 
     // Auto-record toggle
-    GtkWidget* ar_item = gtk_check_menu_item_new_with_label("Auto-record calls");
-    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(ar_item), config.auto_record ? TRUE : FALSE);
+    GtkWidget* ar_item = tfl_check_item("Auto-record calls", config.auto_record);
     g_signal_connect(ar_item, "toggled", G_CALLBACK(on_auto_record_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), ar_item);
 
     // Speaker identification toggle
-    GtkWidget* si_item = gtk_check_menu_item_new_with_label("Speaker identification");
-    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(si_item), config.speaker_identification ? TRUE : FALSE);
+    GtkWidget* si_item = tfl_check_item("Speaker identification", config.speaker_identification);
     g_signal_connect(si_item, "toggled", G_CALLBACK(on_speaker_identification_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), si_item);
 

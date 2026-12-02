@@ -50,6 +50,5 @@ tar = "0.4"
 bzip2 = "0.5"
 
 [dev-dependencies]
-reqwest = { version = "0.12", features = ["json", "blocking"] }
 tokio-test = "0.4"
 tempfile = "3"

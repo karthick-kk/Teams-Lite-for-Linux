@@ -99,6 +99,14 @@ pub struct VadProcessor {
     input_buf: Vec<f32>,
     /// Resampled 16kHz samples waiting for VAD processing.
     resampled_buf: Vec<f32>,
+    /// End time (seconds) of the last segment already returned to the caller.
+    ///
+    /// silero-rs keeps `cached_active_speech` populated after a `SpeechEnd`,
+    /// and `get_current_speech()` returns that cache whenever no speech is in
+    /// progress. Without this guard, `flush()` re-emits the last completed
+    /// segment, producing duplicate transcript lines. We only emit from
+    /// `flush()` if the cached speech extends past what we already returned.
+    last_emitted_end_s: f32,
 }
 
 impl VadProcessor {
@@ -107,16 +115,20 @@ impl VadProcessor {
     /// `vad_model_path` points to a `silero_vad.onnx` file (obtain via
     /// [`ensure_vad_model`]).
     pub fn new(vad_model_path: &Path) -> Result<Self> {
-        // VAD config — tuned for Teams-call speech. Threshold 0.50 as
-        // specified; the remaining parameters match the defaults that
-        // silero-rs ships (derived from the ricky0123/vad reference impl).
+        // VAD config — tuned for Teams-call speech.
+        //
+        // The previous config (redemption 500ms, min_speech 250ms, neg 0.35)
+        // over-segmented: any half-second pause ended a segment, so Parakeet
+        // got 2–5s fragments with no context, producing garbled output with
+        // chopped syllables at boundaries. These values produce longer
+        // segments that give the model enough context for accurate decoding.
         let config = silero_rs::VadConfig {
             sample_rate: VAD_SAMPLE_RATE,
-            positive_speech_threshold: 0.50,
-            negative_speech_threshold: 0.35,
-            redemption_time: std::time::Duration::from_millis(500),
+            positive_speech_threshold: 0.35,
+            negative_speech_threshold: 0.15,
+            redemption_time: std::time::Duration::from_millis(1500),
             pre_speech_pad: std::time::Duration::from_millis(300),
-            post_speech_pad: std::time::Duration::from_millis(400),
+            post_speech_pad: std::time::Duration::from_millis(500),
             min_speech_time: std::time::Duration::from_millis(250),
         };
 
@@ -141,6 +153,7 @@ impl VadProcessor {
             resampler,
             input_buf: Vec::new(),
             resampled_buf: Vec::new(),
+            last_emitted_end_s: 0.0,
         })
     }
 
@@ -204,11 +217,24 @@ impl VadProcessor {
             // speech at 16kHz gives the segment length, end is session time.
             let dur_s = (active.len() as f32) / (VAD_SAMPLE_RATE as f32);
             let start_s = (end_s - dur_s).max(0.0);
-            segments.push(VadSegment {
-                samples: active.to_vec(),
-                start: start_s,
-                end: end_s,
-            });
+            // Guard against re-emitting the last completed segment. silero-rs
+            // keeps `cached_active_speech` populated after a SpeechEnd, and
+            // `get_current_speech()` returns that cache whenever no new speech
+            // is in progress. If the cached speech starts at or before the
+            // furthest point we already returned via drain_windows, it's the
+            // same segment — skip it to avoid duplicate transcript lines.
+            if start_s < self.last_emitted_end_s {
+                tracing::debug!(
+                    "VAD flush: skipping cached speech (start={:.1}s < last_emitted={:.1}s)",
+                    start_s, self.last_emitted_end_s
+                );
+            } else {
+                segments.push(VadSegment {
+                    samples: active.to_vec(),
+                    start: start_s,
+                    end: end_s,
+                });
+            }
         }
 
         // Reset so the processor can be reused for a new recording.
@@ -216,6 +242,7 @@ impl VadProcessor {
         self.resampler.reset();
         self.input_buf.clear();
         self.resampled_buf.clear();
+        self.last_emitted_end_s = 0.0;
 
         Ok(segments)
     }
@@ -271,7 +298,17 @@ impl VadProcessor {
                 } = t
                 {
                     let start = start_timestamp_ms as f32 / 1000.0;
-                    let end = end_timestamp_ms as f32 / 1000.0;
+                    let mut end = end_timestamp_ms as f32 / 1000.0;
+                    // silero-rs can emit end < start when post_speech_pad is
+                    // smaller than the pre-speech pad already folded into
+                    // start_timestamp_ms (seen as "[15.7-14.1s]" in the log).
+                    // Clamp so downstream code never sees a negative range.
+                    if end < start {
+                        end = start;
+                    }
+                    // Track the furthest point we've emitted so flush() does
+                    // not re-emit this same speech from the VAD's cache.
+                    self.last_emitted_end_s = self.last_emitted_end_s.max(end);
                     segments.push(VadSegment { samples, start, end });
                 }
                 // SpeechStart transitions don't carry segments; ignore.

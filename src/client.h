@@ -18,6 +18,7 @@ class TflClient : public CefClient,
                   public CefLifeSpanHandler,
                   public CefDisplayHandler,
                   public CefRequestHandler,
+                  public CefResourceRequestHandler,
                   public CefPermissionHandler,
                   public CefKeyboardHandler,
                   public CefLoadHandler,
@@ -81,6 +82,27 @@ public:
                             const CefString& request_url,
                             CefRefPtr<CefSSLInfo> ssl_info,
                             CefRefPtr<CefCallback> callback) override;
+
+    // CefRequestHandler — return ourselves as the resource request handler
+    // so we can strip CSP headers from Teams document responses.
+    CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+        CefRefPtr<CefBrowser> browser,
+        CefRefPtr<CefFrame> frame,
+        CefRefPtr<CefRequest> request,
+        bool is_navigation,
+        bool is_download,
+        const CefString& request_initiator,
+        bool& disable_default_handling) override {
+        return this;
+    }
+
+    // CefResourceRequestHandler — strip CSP header from Teams main-document
+    // responses so injected JS can fetch() the local recording sidecar on
+    // 127.0.0.1 (Teams' CSP connect-src blocks loopback addresses).
+    bool OnResourceResponse(CefRefPtr<CefBrowser> browser,
+                            CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefRequest> request,
+                            CefRefPtr<CefResponse> response) override;
 
     // CefPermissionHandler
     bool OnRequestMediaAccessPermission(CefRefPtr<CefBrowser> browser,
@@ -149,6 +171,10 @@ public:
 
     // Inject JavaScript into the current Teams frame (used by idle monitor)
     void InjectJS(const char* js);
+
+    // Inject recording overlay + call detector into the current page.
+    // Called when auto-record is toggled on at runtime (after page load).
+    void InjectRecordingJS();
 
     // Apply a theme by name (called from tray menu)
     void ApplyTheme(const std::string& theme_name);

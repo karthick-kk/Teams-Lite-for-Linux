@@ -4,6 +4,72 @@ use crate::asr::model::ParakeetModel;
 use crate::diarize::Diarizer;
 use crate::transcript::TranscriptStore;
 
+/// LLM settings that can be changed at runtime via the settings API.
+///
+/// Persisted as `~/.config/tfl/llm.json` so they survive restarts without
+/// requiring C++ config-file involvement. At startup, the JSON file overrides
+/// env-var defaults (`TFL_LLM_ENDPOINT` etc.).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct LlmSettings {
+    /// OpenAI-compatible base URL (e.g. `https://api.openai.com/v1`).
+    #[serde(default)]
+    pub endpoint: String,
+    /// API key (empty = no Authorization header).
+    #[serde(default)]
+    pub api_key: String,
+    /// Model name to request (e.g. `gpt-4o`).
+    #[serde(default)]
+    pub model: String,
+}
+
+impl LlmSettings {
+    /// Path to the persisted settings file: `~/.config/tfl/llm.json`.
+    fn persistence_path() -> std::path::PathBuf {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        std::path::PathBuf::from(format!("{}/.config/tfl", home)).join("llm.json")
+    }
+
+    /// Load from disk, falling back to defaults if the file doesn't exist.
+    pub fn load() -> Self {
+        let path = Self::persistence_path();
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                match serde_json::from_str::<Self>(&content) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        tracing::warn!("Failed to parse {}: {}", path.display(), e);
+                        Self::default()
+                    }
+                }
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Persist to disk atomically.
+    pub fn save(&self) -> anyhow::Result<()> {
+        let path = Self::persistence_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let json = serde_json::to_string_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+
+    /// Whether summarization is configured (endpoint + model both set).
+    pub fn is_enabled(&self) -> bool {
+        !self.endpoint.is_empty() && !self.model.is_empty()
+    }
+
+    /// Whether all fields are empty (nothing configured).
+    pub fn is_empty(&self) -> bool {
+        self.endpoint.is_empty() && self.api_key.is_empty() && self.model.is_empty()
+    }
+}
+
 /// Global application state shared across axum handlers.
 ///
 /// `recording` holds the live [`RecordingSession`] (if any) behind a
@@ -33,15 +99,26 @@ pub struct AppState {
     pub diarize_status: Mutex<DiarizeStatus>,
     /// Speaker count from last diarization run (for overlay display).
     pub diarize_speaker_count: Mutex<Option<u32>>,
+    /// Live LLM settings (endpoint, API key, model) — mutable at runtime via
+    /// the settings API. Summarization reads these at call time so changes
+    /// take effect immediately without restarting the sidecar.
+    pub llm: Mutex<LlmSettings>,
+    /// Parakeet model download status (polled by the pill UI).
+    pub model_download_status: Mutex<ModelDownloadStatus>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SidecarConfig {
     pub recording_dir: String,
     pub sample_rate: u32,
-    /// Directory containing the Parakeet model files.
+    /// Directory containing the Parakeet model files (Meetily's path, checked
+    /// first for backward compat).
     /// Default: ~/.local/share/com.meetily.ai/models/parakeet/parakeet-tdt-0.6b-v3-int8
     pub asr_models_dir: String,
+    /// TFL's own Parakeet model download directory (used when the Meetily path
+    /// is empty and the user clicks "download" in the pill).
+    /// Default: ~/.cache/tfl/models/parakeet-tdt-0.6b-v3-int8
+    pub parakeet_models_dir: String,
     /// Directory for caching downloaded models (e.g. silero_vad.onnx).
     /// Default: ~/.cache/tfl/models
     pub model_cache_dir: String,
@@ -68,6 +145,32 @@ pub enum DiarizeStatus {
     Complete,
 }
 
+/// Parakeet model download status, surfaced to the pill UI via `/models/status`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelDownloadStatus {
+    /// Model was found at startup (Meetily install or previously downloaded).
+    NotRequired,
+    /// Model is missing and the user hasn't triggered a download yet.
+    NotDownloaded,
+    /// Download in progress: which file, bytes downloaded so far, total bytes.
+    Downloading {
+        current_file: String,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    /// All files downloaded and model loaded successfully.
+    Completed,
+    /// Download or load failed.
+    Failed(String),
+}
+
+impl Default for ModelDownloadStatus {
+    fn default() -> Self {
+        Self::NotDownloaded
+    }
+}
+
 impl Default for SidecarConfig {
     fn default() -> Self {
         let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
@@ -79,6 +182,8 @@ impl Default for SidecarConfig {
                 home
             )
         });
+        let parakeet_models_dir = std::env::var("TFL_PARAKEET_MODELS_DIR")
+            .unwrap_or_else(|_| format!("{}/.cache/tfl/models/parakeet-tdt-0.6b-v3-int8", home));
         let model_cache_dir = std::env::var("TFL_MODEL_CACHE_DIR")
             .unwrap_or_else(|_| format!("{}/.cache/tfl/models", home));
         let diarization_models_dir = std::env::var("TFL_DIARIZATION_MODELS_DIR")
@@ -93,6 +198,7 @@ impl Default for SidecarConfig {
             recording_dir,
             sample_rate: 48000,
             asr_models_dir,
+            parakeet_models_dir,
             model_cache_dir,
             diarization_models_dir,
             speaker_identification,
@@ -103,15 +209,22 @@ impl Default for SidecarConfig {
     }
 }
 
-/// Whether summarization is configured (endpoint + model both set).
-impl SidecarConfig {
-    pub fn summarization_enabled(&self) -> bool {
-        !self.llm_endpoint.is_empty() && !self.llm_model.is_empty()
-    }
-}
-
 impl AppState {
     pub fn new(config: SidecarConfig) -> Arc<Self> {
+        // Load persisted LLM settings from ~/.config/tfl/llm.json. If the file
+        // doesn't exist or is incomplete, fall back to env-var values from
+        // SidecarConfig so existing TFL_LLM_* setups keep working.
+        let mut llm = LlmSettings::load();
+        if llm.endpoint.is_empty() {
+            llm.endpoint = config.llm_endpoint.clone();
+        }
+        if llm.api_key.is_empty() {
+            llm.api_key = config.llm_api_key.clone();
+        }
+        if llm.model.is_empty() {
+            llm.model = config.llm_model.clone();
+        }
+
         Arc::new(Self {
             recording: Mutex::new(None),
             config,
@@ -122,6 +235,8 @@ impl AppState {
             diarize_ready: std::sync::atomic::AtomicBool::new(false),
             diarize_status: Mutex::new(DiarizeStatus::Idle),
             diarize_speaker_count: Mutex::new(None),
+            llm: Mutex::new(llm),
+            model_download_status: Mutex::new(ModelDownloadStatus::NotDownloaded),
         })
     }
 

@@ -5,7 +5,7 @@
 
 use axum::response::sse::{Event, Sse};
 use axum::response::IntoResponse;
-use futures_util::stream::self;
+use futures_util::stream::{self};
 use std::convert::Infallible;
 use std::sync::Arc;
 use tokio_stream::wrappers::BroadcastStream;

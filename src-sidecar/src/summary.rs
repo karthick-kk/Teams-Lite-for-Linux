@@ -178,6 +178,61 @@ pub async fn generate(
     Ok(content)
 }
 
+/// Test an LLM connection by sending a minimal chat completion request.
+///
+/// Sends "Say 'ok'" as the user message. Returns the reply content on
+/// success, or an error string describing the failure. Used by the
+/// settings pane's "Test Connection" button.
+pub async fn test_connection(
+    endpoint: &str,
+    api_key: &str,
+    model: &str,
+) -> Result<String, String> {
+    let url = chat_completions_url(endpoint);
+    let body = ChatRequest {
+        model: model.to_string(),
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Say 'ok'".to_string(),
+        }],
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("client build failed: {e}"))?;
+
+    let mut req = client.post(&url).json(&body);
+    if !api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("request failed: {e}"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("upstream error {}: {}", status.as_u16(), text));
+    }
+
+    let parsed: ChatResponse = resp
+        .json()
+        .await
+        .map_err(|e| format!("bad response: {e}"))?;
+
+    let content = parsed
+        .choices
+        .into_iter()
+        .next()
+        .map(|c| c.message.content)
+        .unwrap_or_default();
+
+    Ok(content)
+}
+
 /// Compute the `/chat/completions` URL from a base endpoint.
 ///
 /// Accepts `https://api.openai.com/v1`, `http://localhost:20128/v1`, or a

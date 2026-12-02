@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.sha }}
   cancel-in-progress: true
 
 env:
@@ -36,10 +36,17 @@ jobs:
             libgtk-3-dev libayatana-appindicator3-dev libnotify-dev \
             libnss3-dev libasound2-dev libcups2-dev libxcomposite-dev \
             libxdamage-dev libxrandr-dev libatk-bridge2.0-dev \
+            libpulse-dev libopus-dev \
             curl dpkg-dev patchelf
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Download CEF
         run: bash packaging/download-cef.sh ${{ env.CEF_DIR }}
+
+      - name: Build sidecar
+        run: bash packaging/build-sidecar.sh build
 
       - name: Build
         run: |
@@ -59,6 +66,7 @@ jobs:
           mkdir -p pkg/${PKG}/usr/share/metainfo
 
           cp build/tfl pkg/${PKG}/usr/lib/tfl/
+          cp build/tfl-recorder pkg/${PKG}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libcef.so pkg/${PKG}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libEGL.so pkg/${PKG}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libGLESv2.so pkg/${PKG}/usr/lib/tfl/
@@ -91,7 +99,7 @@ jobs:
           Section: net
           Priority: optional
           Architecture: amd64
-          Depends: libgtk-3-0, libayatana-appindicator3-1, libnotify4, libnss3, libatk-bridge2.0-0, libcups2, libxcomposite1, libxdamage1, libxrandr2, libasound2
+          Depends: libgtk-3-0, libayatana-appindicator3-1, libnotify4, libnss3, libatk-bridge2.0-0, libcups2, libxcomposite1, libxdamage1, libxrandr2, libasound2, libpulse0, libopus0
           Maintainer: tfl <tfl@dev.tfl>
           Description: Teams Lite for Linux — unofficial Microsoft Teams client
            Native C++/CEF Teams client with Wayland support, HiDPI scaling,
@@ -129,10 +137,15 @@ jobs:
             gtk3-devel libayatana-appindicator-gtk3-devel libnotify-devel \
             nss-devel alsa-lib-devel cups-devel atk-devel at-spi2-atk-devel \
             libXcomposite-devel libXdamage-devel libXrandr-devel \
+            pulseaudio-libs-devel opus-devel openssl-devel \
+            rust cargo \
             rpm-build
 
       - name: Download CEF
         run: bash packaging/download-cef.sh ${{ env.CEF_DIR }}
+
+      - name: Build sidecar
+        run: bash packaging/build-sidecar.sh build
 
       - name: Build
         run: |
@@ -152,6 +165,7 @@ jobs:
           mkdir -p ${DESTDIR}/usr/share/metainfo
 
           cp build/tfl ${DESTDIR}/usr/lib/tfl/
+          cp build/tfl-recorder ${DESTDIR}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libcef.so ${DESTDIR}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libEGL.so ${DESTDIR}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libGLESv2.so ${DESTDIR}/usr/lib/tfl/
@@ -186,7 +200,7 @@ jobs:
           URL:            https://github.com/karthick-kk/Teams-Lite-for-Linux
 
           AutoReqProv:    no
-          Requires:       gtk3, libnotify, nss, at-spi2-atk, cups-libs, libXcomposite, libXdamage, libXrandr, alsa-lib
+          Requires:       gtk3, libnotify, nss, at-spi2-atk, cups-libs, libXcomposite, libXdamage, libXrandr, alsa-lib, pulseaudio-libs, opus
 
           %description
           Native C++/CEF Teams client with Wayland support, HiDPI scaling,
@@ -232,10 +246,14 @@ jobs:
         run: |
           pacman -Syu --noconfirm
           pacman -S --noconfirm cmake pkg-config gtk3 libayatana-appindicator \
-            libnotify nss alsa-lib curl tar patchelf fakeroot zstd
+            libnotify nss alsa-lib curl tar patchelf fakeroot zstd \
+            rust libpulse opus
 
       - name: Download CEF
         run: bash packaging/download-cef.sh ${{ env.CEF_DIR }}
+
+      - name: Build sidecar
+        run: bash packaging/build-sidecar.sh build
 
       - name: Build
         run: |
@@ -253,6 +271,7 @@ jobs:
           mkdir -p ${PKGDIR}/usr/share/metainfo
 
           cp build/tfl ${PKGDIR}/usr/lib/tfl/
+          cp build/tfl-recorder ${PKGDIR}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libcef.so ${PKGDIR}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libEGL.so ${PKGDIR}/usr/lib/tfl/
           cp ${{ env.CEF_DIR }}/Release/libGLESv2.so ${PKGDIR}/usr/lib/tfl/
@@ -294,6 +313,8 @@ jobs:
           depend = libnotify
           depend = nss
           depend = alsa-lib
+          depend = libpulse
+          depend = opus
           EOF
           sed -i 's/^          //' ${PKGDIR}/.PKGINFO
 
@@ -327,10 +348,17 @@ jobs:
             libgtk-3-dev libayatana-appindicator3-dev libnotify-dev \
             libnss3-dev libasound2-dev libcups2-dev libxcomposite-dev \
             libxdamage-dev libxrandr-dev libatk-bridge2.0-dev \
+            libpulse-dev libopus-dev \
             curl patchelf
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Download CEF
         run: bash packaging/download-cef.sh ${{ env.CEF_DIR }}
+
+      - name: Build sidecar
+        run: bash packaging/build-sidecar.sh build
 
       - name: Build
         run: |
@@ -345,6 +373,7 @@ jobs:
           mkdir -p ${PKGDIR}
 
           cp build/tfl ${PKGDIR}/
+          cp build/tfl-recorder ${PKGDIR}/
           cp ${{ env.CEF_DIR }}/Release/libcef.so ${PKGDIR}/
           cp ${{ env.CEF_DIR }}/Release/libEGL.so ${PKGDIR}/
           cp ${{ env.CEF_DIR }}/Release/libGLESv2.so ${PKGDIR}/

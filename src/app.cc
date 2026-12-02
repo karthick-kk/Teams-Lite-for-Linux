@@ -29,6 +29,18 @@ void TflApp::OnBeforeCommandLineProcessing(
     // Disable sandbox (we're not shipping chrome-sandbox suid)
     command_line->AppendSwitch("no-sandbox");
 
+    // Disable web security (CSP + Trusted Types + CORS enforcement).
+    // Teams delivers a strict CSP via a <meta> tag in the document body
+    // (not just a response header), which our header-stripping cannot
+    // remove. That policy's connect-src blocks fetch()/EventSource to
+    // 127.0.0.1 (the recording sidecar) and require-trusted-types-for
+    // blocks the overlay's innerHTML. This shell is a captive Teams
+    // viewer — external links are routed to the system browser in
+    // OnBeforeBrowse, so no non-Teams page ever loads here. Disabling
+    // web security is safe and necessary for the injected recorder JS
+    // to reach the local sidecar.
+    command_line->AppendSwitch("disable-web-security");
+
     // Feature flags: Wayland, PipeWire, VAAPI, echo cancellation
     std::string features =
         "UseOzonePlatform,WaylandWindowDecorations,"

@@ -34,13 +34,63 @@ impl OggEncoder {
 
         let ogg = PacketWriter::new(Cursor::new(Vec::new()));
 
-        Ok(Self {
+        let mut enc = Self {
             opus,
             ogg,
             packet_count: 0,
             sample_rate,
             serial: 0x4f475353, // "OGSS" — arbitrary fixed serial
-        })
+        };
+
+        // Per RFC 7845 §5.1, an OGG/Opus stream MUST begin with an `OpusHead`
+        // identification packet in its own page, followed by an `OpusTags`
+        // metadata packet in its own page. Without these headers, ffmpeg and
+        // other decoders report "Codec not found" and refuse to open the file,
+        // and the diarization decoder fails with an input-shape mismatch.
+        enc.write_opus_head()?;
+        enc.write_opus_tags()?;
+
+        Ok(enc)
+    }
+
+    /// Write the `OpusHead` identification header (RFC 7845 §5.1).
+    fn write_opus_head(&mut self) -> Result<()> {
+        let mut buf = Vec::with_capacity(19);
+        // Magic: "OpusHead"
+        buf.extend_from_slice(b"OpusHead");
+        // Version 1
+        buf.push(1);
+        // Channel count: 1 (mono)
+        buf.push(1);
+        // Pre-skip: 0 (we don't use pre-skip)
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        // Sample rate
+        buf.extend_from_slice(&self.sample_rate.to_le_bytes());
+        // Output gain: 0
+        buf.extend_from_slice(&0i16.to_le_bytes());
+        // Channel mapping family: 0 (mono/stereo, no mapping table)
+        buf.push(0);
+
+        self.ogg
+            .write_packet(buf, self.serial, PacketWriteEndInfo::EndPage, 0)?;
+        Ok(())
+    }
+
+    /// Write the `OpusTags` metadata header (RFC 7845 §5.2).
+    fn write_opus_tags(&mut self) -> Result<()> {
+        let vendor = b"TFL Recorder";
+        let mut buf = Vec::new();
+        // Magic: "OpusTags"
+        buf.extend_from_slice(b"OpusTags");
+        // Vendor string length + string
+        buf.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
+        buf.extend_from_slice(vendor);
+        // Comment list length: 0 comments
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        self.ogg
+            .write_packet(buf, self.serial, PacketWriteEndInfo::EndPage, 0)?;
+        Ok(())
     }
 
     /// Encode a chunk of f32 samples. Chunks should be 20ms (960 samples at 48kHz).
@@ -63,17 +113,10 @@ impl OggEncoder {
         // Absolute granule position: cumulative sample count
         let absgp = (self.packet_count + 1) * 960;
 
-        // Write Opus packet into OGG container.
-        // Use EndPage on the first packet so the Opus header (id packet)
-        // sits in its own page per the OggOpus encapsulation spec.
-        let info = if self.packet_count == 0 {
-            PacketWriteEndInfo::EndPage
-        } else {
-            PacketWriteEndInfo::NormalPacket
-        };
-
+        // Write Opus packet into OGG container. Audio packets use NormalPacket;
+        // the OpusHead and OpusTags header pages were already written in new().
         self.ogg
-            .write_packet(opus_out, self.serial, info, absgp)?;
+            .write_packet(opus_out, self.serial, PacketWriteEndInfo::NormalPacket, absgp)?;
         self.packet_count += 1;
 
         Ok(())

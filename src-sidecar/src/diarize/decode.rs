@@ -33,6 +33,11 @@ fn decode_ogg_bytes(data: &[u8]) -> Result<Vec<f32>> {
     let mut buf = [0f32; 5760]; // max Opus frame: 120ms at 48kHz = 5760 samples
 
     while let Some(packet) = reader.read_packet()? {
+        // Skip the OpusHead and OpusTags header packets — they are not audio
+        // and feeding them to the Opus decoder causes "corrupted stream".
+        if packet.data.starts_with(b"OpusHead") || packet.data.starts_with(b"OpusTags") {
+            continue;
+        }
         let samples = decoder.decode_float(&packet.data, &mut buf, false)
             .map_err(|e| anyhow!("Opus decode error: {}", e))?;
         pcm_48k.extend_from_slice(&buf[..samples]);

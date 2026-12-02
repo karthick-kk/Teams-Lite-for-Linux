@@ -17,7 +17,7 @@ OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
 echo "[sidecar] Building tfl-recorder in $PROJECT_ROOT/src-sidecar"
 
 cd "$PROJECT_ROOT/src-sidecar"
-cargo build --release
+cargo build --release --locked
 
 # Copy binary to output dir
 mkdir -p "$OUTPUT_DIR"

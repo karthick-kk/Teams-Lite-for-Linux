@@ -125,10 +125,14 @@ int main(int argc, char* argv[]) {
                 g_restart_requested = true;
                 tray_request_quit();
             },
-            [&config](bool enabled) {
+            [&config, client](bool enabled) {
                 if (enabled) {
                     if (sidecar_start(config)) {
                         fprintf(stderr, "[tfl] Sidecar started for auto-record\n");
+                        // Inject overlay + call detector into the current page.
+                        // They were skipped at OnLoadEnd because auto_record was
+                        // off when the page loaded; inject them now.
+                        client->InjectRecordingJS();
                     } else {
                         fprintf(stderr, "[tfl] Sidecar failed to start\n");
                     }
