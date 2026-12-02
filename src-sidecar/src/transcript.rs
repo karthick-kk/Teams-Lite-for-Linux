@@ -18,11 +18,23 @@ pub struct TranscriptSegment {
     pub speaker: String,
 }
 
+/// Events broadcast to SSE clients.
+///
+/// `Segment` is sent for each new transcript segment (live during recording).
+/// `Snapshot` is sent when the full transcript is updated (e.g. after
+/// diarization relabels segments) — the overlay clears and re-renders all
+/// lines rather than appending duplicates.
+#[derive(Debug, Clone)]
+pub enum TranscriptEvent {
+    Segment(TranscriptSegment),
+    Snapshot(Vec<TranscriptSegment>),
+}
+
 /// Thread-safe transcript store. Holds segments in memory for SSE snapshots
 /// and persists them to `transcripts.json` incrementally.
 pub struct TranscriptStore {
     segments: Mutex<Vec<TranscriptSegment>>,
-    broadcast_tx: broadcast::Sender<TranscriptSegment>,
+    broadcast_tx: broadcast::Sender<TranscriptEvent>,
 }
 
 impl TranscriptStore {
@@ -59,7 +71,7 @@ impl TranscriptStore {
         segments.push(segment.clone());
 
         // Broadcast to SSE clients (ignore send error — no clients connected).
-        let _ = self.broadcast_tx.send(segment.clone());
+        let _ = self.broadcast_tx.send(TranscriptEvent::Segment(segment.clone()));
 
         // Persist while still holding the lock so file updates stay serialized.
         self.persist_append_locked(&segment, transcript_path)?;
@@ -81,7 +93,7 @@ impl TranscriptStore {
         &self,
     ) -> (
         Vec<TranscriptSegment>,
-        broadcast::Receiver<TranscriptSegment>,
+        broadcast::Receiver<TranscriptEvent>,
     ) {
         let segments = self.segments.lock().unwrap();
         let snapshot = segments.clone();
@@ -90,7 +102,7 @@ impl TranscriptStore {
     }
 
     /// Get a clone of the broadcast receiver (for SSE connections).
-    pub fn subscribe(&self) -> broadcast::Receiver<TranscriptSegment> {
+    pub fn subscribe(&self) -> broadcast::Receiver<TranscriptEvent> {
         self.broadcast_tx.subscribe()
     }
 
@@ -160,10 +172,10 @@ impl TranscriptStore {
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, transcript_path)?;
 
-        // Broadcast updated segments to SSE clients.
-        for seg in segments.iter() {
-            let _ = self.broadcast_tx.send(seg.clone());
-        }
+        // Broadcast a single snapshot event so connected SSE clients clear
+        // their transcript panel and re-render with updated speaker labels.
+        // Sending N individual segment events would duplicate lines.
+        let _ = self.broadcast_tx.send(TranscriptEvent::Snapshot(segments.clone()));
 
         Ok(())
     }
@@ -235,5 +247,42 @@ mod tests {
 
         let snapshot = store.snapshot();
         assert_eq!(snapshot[0].speaker, "mixed");
+    }
+
+    #[test]
+    fn test_update_speakers_broadcasts_snapshot() {
+        let store = TranscriptStore::new(64);
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("transcripts.json");
+
+        store.add("Hello", 0.0, 2.0, &path).unwrap();
+        store.add("World", 2.0, 4.0, &path).unwrap();
+
+        // Subscribe to receive broadcast events.
+        let mut rx = store.subscribe();
+
+        // Drain the two Segment events from add().
+        let _ = rx.try_recv(); // Segment("Hello")
+        let _ = rx.try_recv(); // Segment("World")
+
+        let assignments = vec![
+            (0, "speaker_00".to_string()),
+            (1, "speaker_01".to_string()),
+        ];
+        store.update_speakers(&assignments, &path).unwrap();
+
+        // Should receive exactly one Snapshot event (not two Segment events).
+        let event = rx.try_recv().expect("expected a broadcast event");
+        match event {
+            TranscriptEvent::Snapshot(segs) => {
+                assert_eq!(segs.len(), 2);
+                assert_eq!(segs[0].speaker, "speaker_00");
+                assert_eq!(segs[1].speaker, "speaker_01");
+            }
+            TranscriptEvent::Segment(_) => panic!("expected Snapshot, got Segment"),
+        }
+
+        // No more events.
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -107,11 +107,16 @@ impl SegmentationModel {
             return Ok(Vec::new());
         }
 
-        // Frame duration in seconds (= window_shift / sample_rate).
-        let frame_duration = self.window_shift as f32 / self.sample_rate as f32;
+        // Run sliding-window inference. Returns the de-overlapped per-frame
+        // label stream and the number of audio samples each output frame
+        // covers.
+        let (all_labels, samples_per_frame) = self.run_sliding_window(samples)?;
+        if all_labels.is_empty() || samples_per_frame <= 0.0 {
+            return Ok(Vec::new());
+        }
 
-        // Run sliding-window inference.
-        let all_labels = self.run_sliding_window(samples)?;
+        // Frame duration in seconds — the per-frame width, not the window hop.
+        let frame_duration = samples_per_frame / self.sample_rate as f32;
 
         // Merge consecutive frames with the same active-speaker set into segments.
         let segments = merge_labels_to_segments(&all_labels, frame_duration);
@@ -119,64 +124,71 @@ impl SegmentationModel {
         Ok(segments)
     }
 
-    /// Run the segmentation model on overlapping windows.
+    /// Run the segmentation model on overlapping windows and stitch the
+    /// results into a single, non-overlapping per-frame label stream.
     ///
-    /// For each window, we get `[num_frames, num_classes]` output. We take
-    /// the argmax per frame and decode it to a speaker-active vector via the
-    /// powerset mapping. Overlapping windows are stitched by taking the
-    /// majority vote (or simply the last window's label for overlapping frames).
-    fn run_sliding_window(&self, samples: &[f32]) -> Result<Vec<Vec<bool>>> {
+    /// Returns `(labels, samples_per_frame)` where `samples_per_frame` is
+    /// the number of input audio samples each output frame covers
+    /// (`window_size / num_frames`). Consecutive windows hop by
+    /// `window_shift` and overlap heavily; naïvely concatenating every
+    /// window's frames would inflate the label stream ~10× and make
+    /// `merge_labels_to_segments` compute timestamps against the inflated
+    /// index. Instead, [`stitch_windows`] keeps only frames whose center
+    /// advances past the frontier already emitted by prior windows.
+    fn run_sliding_window(&self, samples: &[f32]) -> Result<(Vec<Vec<bool>>, f32)> {
         let n = samples.len();
         let ws = self.window_size;
         let shift = self.window_shift;
 
+        // Build (global_start, zero-padded_window) pairs.
+        let mut windows: Vec<(usize, Vec<f32>)> = Vec::new();
         if n <= ws {
-            // Single window, zero-padded.
             let mut buf = vec![0.0f32; ws];
             buf[..n].copy_from_slice(&samples[..n]);
-            return self.process_window(&buf, n);
+            windows.push((0, buf));
+        } else {
+            let num_chunks = (n - ws) / shift + 1;
+            for i in 0..num_chunks {
+                let start = i * shift;
+                let end = (start + ws).min(n);
+                let mut window = vec![0.0; ws];
+                window[..end - start].copy_from_slice(&samples[start..end]);
+                windows.push((start, window));
+            }
+            // Trailing partial window (only if there is audio past the last
+            // full window start).
+            let last_start = num_chunks * shift;
+            if last_start < n {
+                let mut window = vec![0.0; ws];
+                window[..n - last_start].copy_from_slice(&samples[last_start..]);
+                windows.push((last_start, window));
+            }
         }
 
-        let num_chunks = (n - ws) / shift + 1;
-        let has_last = ((n - ws) % shift) > 0;
-
-        let mut all_labels: Vec<Vec<bool>> = Vec::new();
-
-        for i in 0..num_chunks {
-            let start = i * shift;
-            let end = (start + ws).min(n);
-            let chunk = &samples[start..end];
-
-            // Zero-pad if needed (last partial chunk).
-            let window: Vec<f32> = if chunk.len() < ws {
-                let mut w = vec![0.0; ws];
-                w[..chunk.len()].copy_from_slice(chunk);
-                w
-            } else {
-                chunk.to_vec()
-            };
-
-            let labels = self.process_window(&window, end - start)?;
-            all_labels.extend(labels);
+        let mut window_labels: Vec<Vec<Vec<bool>>> = Vec::with_capacity(windows.len());
+        let mut window_starts: Vec<usize> = Vec::with_capacity(windows.len());
+        for (start, window) in windows {
+            let labels = self.process_window(&window)?;
+            window_starts.push(start);
+            window_labels.push(labels);
         }
 
-        if has_last {
-            let start = num_chunks * shift;
-            let chunk = &samples[start..];
-            let mut window = vec![0.0; ws];
-            window[..chunk.len()].copy_from_slice(chunk);
-            let labels = self.process_window(&window, chunk.len())?;
-            all_labels.extend(labels);
-        }
+        let num_frames = window_labels.first().map(|w| w.len()).unwrap_or(0);
+        let samples_per_frame = if num_frames > 0 {
+            ws as f32 / num_frames as f32
+        } else {
+            0.0
+        };
 
-        Ok(all_labels)
+        let stitched = stitch_windows(&window_labels, &window_starts, ws);
+        Ok((stitched, samples_per_frame))
     }
 
     /// Process a single window through the ONNX model.
     ///
     /// Returns a vector of per-frame speaker-active vectors (length = num_frames
     /// in the model output, each element is a `Vec<bool>` of length `num_speakers`).
-    fn process_window(&self, window: &[f32], _valid_samples: usize) -> Result<Vec<Vec<bool>>> {
+    fn process_window(&self, window: &[f32]) -> Result<Vec<Vec<bool>>> {
         let mut session = self.session.lock().unwrap();
 
         // Read input/output names before `run()` — `SessionOutputs` borrows
@@ -272,6 +284,53 @@ fn build_powerset_mapping(num_classes: usize, powerset_max_classes: usize, num_s
     mapping
 }
 
+/// Stitch overlapping per-window label streams into a single non-overlapping
+/// per-frame label stream.
+///
+/// Each window's labels are a `Vec<Vec<bool>>` of length `num_frames`, where
+/// frame `f` covers audio samples `[f * samples_per_frame, (f+1) *
+/// samples_per_frame)` within the window starting at `window_starts[i]`.
+/// Consecutive windows overlap (hop = `window_shift < window_size`). We emit
+/// a frame only if its **center** is past the frontier (the center of the
+/// last-emitted frame from any prior window). This naturally handles the
+/// final window: its tail frames whose centers exceed the frontier are
+/// new territory and get emitted.
+pub fn stitch_windows(
+    window_labels: &[Vec<Vec<bool>>],
+    window_starts: &[usize],
+    window_size: usize,
+) -> Vec<Vec<bool>> {
+    if window_labels.is_empty() {
+        return Vec::new();
+    }
+    let num_frames = window_labels[0].len();
+    if num_frames == 0 {
+        return Vec::new();
+    }
+    let samples_per_frame = window_size as f64 / num_frames as f64;
+
+    let mut stitched: Vec<Vec<bool>> = Vec::new();
+    let mut frontier: f64 = -1.0; // center-sample position already emitted
+
+    for (i, labels) in window_labels.iter().enumerate() {
+        let win_start = window_starts[i] as f64;
+
+        for (f, frame) in labels.iter().enumerate() {
+            let center = win_start + (f as f64 + 0.5) * samples_per_frame;
+            // Emit this frame only if its center is past the frontier
+            // (not already covered by a prior window's emitted frames).
+            // This naturally handles the last window: its tail frames
+            // whose centers exceed the frontier are new territory.
+            if center > frontier {
+                stitched.push(frame.clone());
+                frontier = center;
+            }
+        }
+    }
+
+    stitched
+}
+
 /// Merge consecutive frames with the same active-speaker set into segments.
 ///
 /// A segment starts when any speaker becomes active and ends when all
@@ -365,5 +424,57 @@ mod tests {
         let labels: Vec<Vec<bool>> = vec![inactive; 10];
         let segments = merge_labels_to_segments(&labels, 0.1);
         assert_eq!(segments.len(), 0);
+    }
+
+    #[test]
+    fn test_stitch_single_window() {
+        // One window of 10 frames → all frames emitted, no overlap.
+        let w: Vec<Vec<bool>> = vec![vec![true; 3]; 10];
+        let labels = vec![w];
+        let starts = vec![0];
+        let stitched = stitch_windows(&labels, &starts, 8000);
+        assert_eq!(stitched.len(), 10);
+    }
+
+    #[test]
+    fn test_stitch_overlapping_windows_no_duplication() {
+        // window_size = 8000, shift = 800 (10% hop), 10 frames per window.
+        // samples_per_frame = 800. Window 0 covers [0, 8000), window 1
+        // covers [800, 8800). Frame centers in window 0 are at 400, 1200,
+        // ..., 7600. After window 0, frontier = 7600. Window 1 frame
+        // centers are at 1200, 2000, ..., 8400. Only frames whose center
+        // >= 7600 are emitted from window 1 → the last frame at center
+        // 8400. Total = 10 (from w0) + 1 (from w1) = 11.
+        let active = vec![true; 3];
+        let inactive = vec![false; 3];
+        let w0: Vec<Vec<bool>> = (0..10).map(|i| if i < 8 { active.clone() } else { inactive.clone() }).collect();
+        let w1: Vec<Vec<bool>> = (0..10).map(|i| if i < 2 { inactive.clone() } else { active.clone() }).collect();
+        let labels = vec![w0, w1];
+        let starts = vec![0, 800];
+        let stitched = stitch_windows(&labels, &starts, 8000);
+        // 10 from w0 + 1 from w1 (only the frame at center 8400 > 7600).
+        assert_eq!(stitched.len(), 11);
+    }
+
+    #[test]
+    fn test_stitch_last_window_emits_all_remaining() {
+        // 3 windows, 4 frames each, window_size=4000, shift=1000.
+        // samples_per_frame = 1000.
+        // w0 starts at 0: centers 500, 1500, 2500, 3500 → all emitted, frontier=3500.
+        // w1 starts at 1000: centers 1500, 2500, 3500, 4500 → only 4500 > 3500, frontier=4500.
+        // w2 starts at 2000: centers 2500, 3500, 4500, 5500 → only 5500 > 4500, frontier=5500.
+        // Total = 4 + 1 + 1 = 6.
+        let f = vec![true; 1];
+        let w: Vec<Vec<bool>> = vec![f; 4];
+        let labels: Vec<Vec<Vec<bool>>> = vec![w.clone(), w.clone(), w];
+        let starts = vec![0, 1000, 2000];
+        let stitched = stitch_windows(&labels, &starts, 4000);
+        assert_eq!(stitched.len(), 6);
+    }
+
+    #[test]
+    fn test_stitch_empty() {
+        let stitched = stitch_windows(&[], &[], 8000);
+        assert!(stitched.is_empty());
     }
 }

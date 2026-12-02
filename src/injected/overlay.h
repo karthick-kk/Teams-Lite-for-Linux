@@ -163,9 +163,15 @@ inline const char* kOverlayJS = R"JS(
                                 dotEl.classList.add('idle');
                                 stopBtn.style.display = 'none';
                                 timerEl.textContent = '00:00';
-                                disconnectSSE();
-                                overlayEl.style.display = 'none';
-                                if (transcriptEl) transcriptEl.innerHTML = '';
+                                // Don't disconnect SSE or hide if diarization
+                                // is starting — the store stays alive and will
+                                // broadcast a snapshot with updated speaker
+                                // labels that we need to receive.
+                                if (!data.diarizing) {
+                                    disconnectSSE();
+                                    overlayEl.style.display = 'none';
+                                    if (transcriptEl) transcriptEl.innerHTML = '';
+                                }
                             }
                             // Check if diarization is starting.
                             if (data.diarizing && !diarizing) {
@@ -201,14 +207,16 @@ inline const char* kOverlayJS = R"JS(
         });
         eventSource.onerror = function() {
             if (eventSource) { eventSource.close(); eventSource = null; }
-            // When recording stops, the sidecar returns 204 which triggers
-            // onerror. The status poll will detect recording=false and clean
-            // up. Only retry if we're still recording.
-            if (recording) {
+            // When recording stops and no diarization is pending, the sidecar
+            // returns 204 which triggers onerror. The status poll will detect
+            // recording=false and clean up. Retry if still recording OR if
+            // diarization is in progress (store is alive, connection may
+            // have dropped transiently).
+            if (recording || diarizing) {
                 if (sseRetryTimer) clearTimeout(sseRetryTimer);
                 sseRetryTimer = setTimeout(function() {
                     sseRetryTimer = null;
-                    if (recording && port) {
+                    if ((recording || diarizing) && port) {
                         sseRetryDelay = Math.min(sseRetryDelay * 2, 10000);
                         connectSSE(port);
                     }
@@ -265,8 +273,13 @@ inline const char* kOverlayJS = R"JS(
     }
 
     function reconnectForUpdatedTranscript(p) {
-        // Reconnect SSE to get the snapshot with updated speaker labels.
-        connectSSE(p);
+        // SSE was kept alive during diarization, so the snapshot broadcast
+        // from update_speakers should have already arrived with updated
+        // speaker labels. But if the connection dropped, reconnect to fetch
+        // the final state. connectSSE is idempotent (closes existing first).
+        if (!eventSource) {
+            connectSSE(p);
+        }
         // After a brief delay to receive the snapshot, hide the overlay.
         setTimeout(function() {
             if (!diarizing) {

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
-use crate::transcript::TranscriptStore;
+use crate::transcript::{TranscriptEvent, TranscriptStore};
 
 /// SSE handler for `GET /transcript`.
 /// Sends snapshot of existing segments, then live updates.
@@ -26,10 +26,16 @@ pub async fn transcript_sse(
     // Live stream: broadcast receiver.
     let live_stream = BroadcastStream::new(rx).filter_map(|result| {
         match result {
-            Ok(segment) => {
+            Ok(TranscriptEvent::Segment(segment)) => {
                 let json = serde_json::to_string(&segment).ok()?;
                 Some(Ok::<_, Infallible>(
                     Event::default().event("segment").data(json),
+                ))
+            }
+            Ok(TranscriptEvent::Snapshot(segments)) => {
+                let json = serde_json::to_string(&segments).ok()?;
+                Some(Ok::<_, Infallible>(
+                    Event::default().event("snapshot").data(json),
                 ))
             }
             Err(_) => None,
