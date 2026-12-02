@@ -74,7 +74,14 @@ inline const char* kCallDetectorJS = R"JS(
         if (!inCall) return;
         inCall = false;
         console.log('[tfl] Call ended');
-        postToSidecar('/record/stop');
+        if (!sidecarPort) return;
+        var url = 'http://127.0.0.1:' + sidecarPort + '/record/stop';
+        // sendBeacon survives page unload; fetch with keepalive is a fallback.
+        if (navigator.sendBeacon) {
+            navigator.sendBeacon(url);
+        } else {
+            fetch(url, {method: 'POST', keepalive: true}).catch(function(){});
+        }
     }
 
     function scheduleCallEnd() {
@@ -99,7 +106,6 @@ inline const char* kCallDetectorJS = R"JS(
             info = {state: state, hasConnected: false};
             connections.set(pc, info);
         }
-        var wasConnected = info.hasConnected;
         info.state = state;
         if (state === 'connected') {
             info.hasConnected = true;

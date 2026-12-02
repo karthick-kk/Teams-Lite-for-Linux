@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::task::spawn_blocking;
+use tower_http::cors::CorsLayer;
 
 use crate::asr::vad::{ensure_vad_model, VadProcessor};
 use crate::asr::worker;
@@ -41,6 +42,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/recordings", get(list_recordings))
         .route("/recordings/{id}", get(get_recording).delete(delete_recording))
         .route("/transcript", get(transcript_sse_handler))
+        .layer(CorsLayer::very_permissive())
         .with_state(state)
 }
 
