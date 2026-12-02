@@ -50,6 +50,13 @@ pub struct SidecarConfig {
     pub diarization_models_dir: String,
     /// Whether speaker identification is enabled (tray toggle).
     pub speaker_identification: bool,
+    /// OpenAI-compatible endpoint for LLM summarization (base URL, e.g.
+    /// `http://localhost:20128/v1`). Empty disables summarization.
+    pub llm_endpoint: String,
+    /// API key for the LLM endpoint (empty = no auth header).
+    pub llm_api_key: String,
+    /// Model name to request (e.g. `clef-kiro`).
+    pub llm_model: String,
 }
 
 /// Diarization status for the overlay.
@@ -79,6 +86,9 @@ impl Default for SidecarConfig {
         let speaker_identification = std::env::var("TFL_SPEAKER_IDENTIFICATION")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(true);
+        let llm_endpoint = std::env::var("TFL_LLM_ENDPOINT").unwrap_or_default();
+        let llm_api_key = std::env::var("TFL_LLM_API_KEY").unwrap_or_default();
+        let llm_model = std::env::var("TFL_LLM_MODEL").unwrap_or_default();
         Self {
             recording_dir,
             sample_rate: 48000,
@@ -86,7 +96,17 @@ impl Default for SidecarConfig {
             model_cache_dir,
             diarization_models_dir,
             speaker_identification,
+            llm_endpoint,
+            llm_api_key,
+            llm_model,
         }
+    }
+}
+
+/// Whether summarization is configured (endpoint + model both set).
+impl SidecarConfig {
+    pub fn summarization_enabled(&self) -> bool {
+        !self.llm_endpoint.is_empty() && !self.llm_model.is_empty()
     }
 }
 

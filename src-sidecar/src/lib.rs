@@ -6,4 +6,5 @@ pub mod recording;
 pub mod sse;
 pub mod state;
 pub mod store;
+pub mod summary;
 pub mod transcript;

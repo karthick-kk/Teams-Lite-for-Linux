@@ -82,6 +82,17 @@ bool sidecar_start(const TflConfig& config) {
         setenv("TFL_SPEAKER_IDENTIFICATION",
                config.speaker_identification ? "true" : "false", 1);
 
+        // Pass LLM summarization settings to the sidecar.
+        if (!config.llm_endpoint.empty()) {
+            setenv("TFL_LLM_ENDPOINT", config.llm_endpoint.c_str(), 1);
+        }
+        if (!config.llm_api_key.empty()) {
+            setenv("TFL_LLM_API_KEY", config.llm_api_key.c_str(), 1);
+        }
+        if (!config.llm_model.empty()) {
+            setenv("TFL_LLM_MODEL", config.llm_model.c_str(), 1);
+        }
+
         // exec the sidecar
         execl(binary.c_str(), "tfl-recorder", (char*)nullptr);
         // execl only returns on error

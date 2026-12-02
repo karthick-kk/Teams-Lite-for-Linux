@@ -41,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/record/status", get(record_status))
         .route("/recordings", get(list_recordings))
         .route("/recordings/{id}", get(get_recording).delete(delete_recording))
+        .route("/recordings/{id}/summarize", post(summarize_recording))
         .route("/transcript", get(transcript_sse_handler))
         .layer(CorsLayer::very_permissive())
         .with_state(state)
@@ -455,9 +456,103 @@ async fn get_recording(
         )
         .unwrap_or_default();
 
+        // Read the summary if it exists.
+        let summary_path = std::path::PathBuf::from(&root)
+            .join(&entry.folder)
+            .join("summary.md");
+        let summary = if summary_path.exists() {
+            std::fs::read_to_string(&summary_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
         Ok::<_, (StatusCode, String)>(json!({
             "metadata": meta,
             "transcript": transcript,
+            "summary": summary,
+        }))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    Ok(Json(result))
+}
+
+/// `POST /recordings/{id}/summarize` — generate (or regenerate) a summary.
+///
+/// Reads the persisted transcript, flattens it to timestamped text, calls the
+/// LLM, and writes `summary.md` next to the recording. Updates
+/// `metadata.json.has_summary` and `index.json`.
+async fn summarize_recording(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    if !state.config.summarization_enabled() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Summarization not configured (set TFL_LLM_ENDPOINT and TFL_LLM_MODEL)".to_string(),
+        ));
+    }
+
+    let root = state.config.recording_dir.clone();
+    let endpoint = state.config.llm_endpoint.clone();
+    let api_key = state.config.llm_api_key.clone();
+    let model = state.config.llm_model.clone();
+    let id_clone = id.clone();
+
+    let result = spawn_blocking(move || {
+        let idx = index::Index::load(&root)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        let entry = idx.entries().iter().find(|e| e.meeting_id == id_clone)
+            .ok_or((StatusCode::NOT_FOUND, "Recording not found".to_string()))?;
+
+        let folder = std::path::PathBuf::from(&root).join(&entry.folder);
+        let transcript_path = folder.join("transcripts.json");
+        let summary_path = folder.join("summary.md");
+
+        let transcript = TranscriptStore::load(&transcript_path).unwrap_or_default();
+        if transcript.is_empty() {
+            return Err((StatusCode::CONFLICT, "No transcript to summarize".to_string()));
+        }
+
+        let transcript_text = crate::summary::flatten_transcript(&transcript);
+
+        // Call the LLM (blocking — we're inside spawn_blocking).
+        let rt = tokio::runtime::Handle::current();
+        let markdown = rt.block_on(crate::summary::generate(
+            &endpoint, &api_key, &model, &transcript_text,
+        )).map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+
+        // Write summary.md atomically.
+        let tmp = summary_path.with_extension("md.tmp");
+        std::fs::write(&tmp, &markdown)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        std::fs::rename(&tmp, &summary_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+        // Update metadata.json.
+        let meta_path = folder.join("metadata.json");
+        if let Ok(mut meta) = metadata::Metadata::read(&meta_path) {
+            meta.has_summary = true;
+            let _ = meta.write_atomic(&meta_path);
+        }
+
+        // Update index.json.
+        if let Ok(mut idx) = index::Index::load(&root) {
+            for entry in idx.entries.iter_mut() {
+                if entry.meeting_id == id_clone {
+                    entry.has_summary = true;
+                }
+            }
+            let _ = idx.write_atomic(&root);
+        }
+
+        tracing::info!("Summary generated for meeting {}", id_clone);
+
+        Ok::<_, (StatusCode, String)>(json!({
+            "meeting_id": id_clone,
+            "summary": markdown,
         }))
     })
     .await

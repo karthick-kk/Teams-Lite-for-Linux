@@ -19,13 +19,17 @@ using AutoRecordCallback = std::function<void(bool enabled)>;
 // Callback type for speaker identification toggle
 using SpeakerIdentificationCallback = std::function<void(bool enabled)>;
 
+// Callback type for "Recordings" menu item (open history dialog)
+using RecordingsCallback = std::function<void()>;
+
 // Initialize the system tray icon
 void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
                const TflConfig& config, const std::vector<std::string>& themes,
                ThemeChangeCallback on_theme_change,
                RestartCallback on_restart,
                AutoRecordCallback on_auto_record,
-               SpeakerIdentificationCallback on_speaker_identification);
+               SpeakerIdentificationCallback on_speaker_identification,
+               RecordingsCallback on_recordings = nullptr);
 
 // Update the tray tooltip text
 void tray_set_tooltip(const std::string& text);

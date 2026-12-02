@@ -13,11 +13,13 @@ TflWindowDelegate::TflWindowDelegate(CefRefPtr<CefBrowserView> browser_view,
                                      const std::vector<std::string>& themes,
                                      std::function<void()> on_restart,
                                      AutoRecordCallback on_auto_record,
-                                     SpeakerIdentificationCallback on_speaker_identification)
+                                     SpeakerIdentificationCallback on_speaker_identification,
+                                     RecordingsCallback on_recordings)
     : browser_view_(browser_view), config_(config), client_(client),
       themes_(themes), on_restart_(std::move(on_restart)),
       on_auto_record_(std::move(on_auto_record)),
-      on_speaker_identification_(std::move(on_speaker_identification)) {}
+      on_speaker_identification_(std::move(on_speaker_identification)),
+      on_recordings_(std::move(on_recordings)) {}
 
 void TflWindowDelegate::OnWindowCreated(CefRefPtr<CefWindow> window) {
     window->AddChildView(browser_view_);
@@ -35,7 +37,8 @@ void TflWindowDelegate::OnWindowCreated(CefRefPtr<CefWindow> window) {
             },
             restart_cb,
             on_auto_record_,
-            on_speaker_identification_);
+            on_speaker_identification_,
+            on_recordings_);
     }
 
     // Re-show window when notification is clicked

@@ -18,6 +18,7 @@ static ThemeChangeCallback g_theme_callback;
 static RestartCallback g_restart_callback;
 static AutoRecordCallback g_auto_record_callback;
 static SpeakerIdentificationCallback g_speaker_id_callback;
+static RecordingsCallback g_recordings_callback;
 
 // Helper to run a lambda on CEF's UI thread
 class CefLambdaTask : public CefTask {
@@ -132,12 +133,23 @@ static void on_speaker_identification_toggled(GtkCheckMenuItem* item, gpointer) 
     }
 }
 
+static void on_recordings_activate(GtkMenuItem*, gpointer) {
+    fprintf(stderr, "[tfl] Recordings menu activated\n");
+    if (g_recordings_callback) {
+        RecordingsCallback cb = g_recordings_callback;
+        CefPostTask(TID_UI, new CefLambdaTask([cb]() {
+            cb();
+        }));
+    }
+}
+
 void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
                const TflConfig& config, const std::vector<std::string>& themes,
                ThemeChangeCallback on_theme_change,
                RestartCallback on_restart,
                AutoRecordCallback on_auto_record,
-               SpeakerIdentificationCallback on_speaker_identification) {
+               SpeakerIdentificationCallback on_speaker_identification,
+               RecordingsCallback on_recordings) {
     g_browser = browser;
     g_window = window;
     g_config = config;
@@ -145,6 +157,7 @@ void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
     g_restart_callback = std::move(on_restart);
     g_auto_record_callback = std::move(on_auto_record);
     g_speaker_id_callback = std::move(on_speaker_identification);
+    g_recordings_callback = std::move(on_recordings);
 
     // Find the source SVG icon
     char exe_path[4096];
@@ -309,6 +322,11 @@ void tray_init(CefRefPtr<CefBrowser> browser, CefRefPtr<CefWindow> window,
     g_signal_connect(si_item, "toggled", G_CALLBACK(on_speaker_identification_toggled), nullptr);
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), si_item);
 
+    // Recordings menu item (open history dialog)
+    GtkWidget* rec_item = gtk_menu_item_new_with_label("Recordings");
+    g_signal_connect(rec_item, "activate", G_CALLBACK(on_recordings_activate), nullptr);
+    gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), rec_item);
+
     // Separator
     gtk_menu_shell_append(GTK_MENU_SHELL(g_menu), gtk_separator_menu_item_new());
 
@@ -358,5 +376,6 @@ void tray_shutdown() {
     g_restart_callback = nullptr;
     g_auto_record_callback = nullptr;
     g_speaker_id_callback = nullptr;
+    g_recordings_callback = nullptr;
     fprintf(stderr, "[tfl] Tray shutdown\n");
 }

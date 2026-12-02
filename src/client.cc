@@ -6,6 +6,7 @@
 #include "sidecar.h"
 #include "injected/call-detector.h"
 #include "injected/overlay.h"
+#include "injected/history.h"
 #include "include/cef_app.h"
 #include "include/views/cef_browser_view.h"
 #include <cstdio>
@@ -515,6 +516,9 @@ void TflClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
     if (config_.auto_record) {
         frame->ExecuteJavaScript(kOverlayJS, url, 0);
     }
+
+    // Inject recording history dialog (always available; opens from tray menu)
+    frame->ExecuteJavaScript(kHistoryJS, url, 0);
 }
 
 // --- Display ---

@@ -57,6 +57,9 @@ static void parse_config_file(const std::string& path, TflConfig& cfg) {
         else if (key == "auto_record") cfg.auto_record = (val == "true" || val == "1");
         else if (key == "recording_dir") cfg.recording_dir = val;
         else if (key == "speaker_identification") cfg.speaker_identification = (val == "true" || val == "1");
+        else if (key == "llm_endpoint") cfg.llm_endpoint = val;
+        else if (key == "llm_api_key") cfg.llm_api_key = val;
+        else if (key == "llm_model") cfg.llm_model = val;
     }
 }
 
@@ -145,6 +148,9 @@ TflConfig load_config() {
     if (const char* v = std::getenv("TFL_SPEAKER_IDENTIFICATION")) {
         cfg.speaker_identification = (std::string(v) == "true" || std::string(v) == "1");
     }
+    if (const char* v = std::getenv("TFL_LLM_ENDPOINT")) cfg.llm_endpoint = v;
+    if (const char* v = std::getenv("TFL_LLM_API_KEY")) cfg.llm_api_key = v;
+    if (const char* v = std::getenv("TFL_LLM_MODEL")) cfg.llm_model = v;
     if (cfg.recording_dir.empty()) {
         cfg.recording_dir = home_dir + "/Documents/tfl-recordings";
     }

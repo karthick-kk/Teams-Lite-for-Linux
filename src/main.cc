@@ -140,6 +140,9 @@ int main(int argc, char* argv[]) {
                 config.speaker_identification = enabled;
                 fprintf(stderr, "[tfl] Speaker identification: %s\n",
                         enabled ? "enabled" : "disabled");
+            },
+            [client]() {
+                client->InjectJS("window.__tflHistoryToggle && window.__tflHistoryToggle();");
             }));
 
     // Start idle-aware presence monitor

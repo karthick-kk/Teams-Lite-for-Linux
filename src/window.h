@@ -21,7 +21,8 @@ public:
                       const std::vector<std::string>& themes = {},
                       std::function<void()> on_restart = nullptr,
                       AutoRecordCallback on_auto_record = nullptr,
-                      SpeakerIdentificationCallback on_speaker_identification = nullptr);
+                      SpeakerIdentificationCallback on_speaker_identification = nullptr,
+                      RecordingsCallback on_recordings = nullptr);
 
     // CefWindowDelegate
     void OnWindowCreated(CefRefPtr<CefWindow> window) override;
@@ -40,6 +41,7 @@ private:
     std::function<void()> on_restart_;
     AutoRecordCallback on_auto_record_;
     SpeakerIdentificationCallback on_speaker_identification_;
+    RecordingsCallback on_recordings_;
 
     IMPLEMENT_REFCOUNTING(TflWindowDelegate);
     DISALLOW_COPY_AND_ASSIGN(TflWindowDelegate);

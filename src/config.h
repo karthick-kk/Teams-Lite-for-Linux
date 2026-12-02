@@ -21,6 +21,9 @@ struct TflConfig {
     bool auto_record = false;              // Auto-record Teams calls
     std::string recording_dir;             // Default: ~/Documents/tfl-recordings (empty = auto)
     bool speaker_identification = true;  // Post-call speaker diarization (default on)
+    std::string llm_endpoint;             // OpenAI-compatible base URL (empty = summarize disabled)
+    std::string llm_api_key;              // Bearer token for the endpoint
+    std::string llm_model;                // Model name to request
 };
 
 TflConfig load_config();
