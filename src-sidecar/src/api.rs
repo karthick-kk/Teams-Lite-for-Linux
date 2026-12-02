@@ -212,6 +212,7 @@ async fn record_stop(
             // Set status to Processing.
             *state_clone.diarize_status.lock().unwrap() =
                 crate::state::DiarizeStatus::Processing;
+            *state_clone.diarize_speaker_count.lock().unwrap() = None;
 
             let state_for_diarize = state_clone.clone();
             let config_for_diarize = config.clone();
@@ -322,6 +323,9 @@ fn run_diarization(
             .map(|m| m as u32 + 1)
             .unwrap_or(0);
 
+        // Store speaker count for the overlay to display.
+        *state.diarize_speaker_count.lock().unwrap() = Some(speaker_count);
+
         let meta_path = folder.join("metadata.json");
         if let Ok(mut meta) = crate::store::metadata::Metadata::read(&meta_path) {
             meta.speaker_count = Some(speaker_count);
@@ -387,6 +391,7 @@ fn map_speakers_to_transcripts(
 async fn record_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let guard = state.recording.lock().unwrap();
     let diarize_status = state.diarize_status.lock().unwrap().clone();
+    let speaker_count = *state.diarize_speaker_count.lock().unwrap();
     match &*guard {
         Some(session) => {
             let elapsed = (chrono::Utc::now() - session.started_at()).num_seconds();
@@ -396,6 +401,7 @@ async fn record_status(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "elapsed_seconds": elapsed,
                 "meeting_id": session.meeting_id(),
                 "diarizing": matches!(diarize_status, DiarizeStatus::Processing),
+                "speaker_count": speaker_count,
             }))
         }
         None => {
@@ -404,6 +410,7 @@ async fn record_status(State(state): State<Arc<AppState>>) -> Json<Value> {
             Json(json!({
                 "recording": false,
                 "diarizing": diarizing,
+                "speaker_count": speaker_count,
             }))
         }
     }

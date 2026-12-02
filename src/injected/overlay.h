@@ -238,8 +238,15 @@ inline const char* kOverlayJS = R"JS(
                             diarizing = false;
                             clearInterval(diarizePollTimer);
                             diarizePollTimer = null;
-                            // Reload transcript to get speaker labels.
-                            reconnectForUpdatedTranscript(p);
+                            // Show speaker count if available.
+                            if (data.speaker_count && data.speaker_count > 0) {
+                                if (timerEl) timerEl.textContent = data.speaker_count + ' speaker' + (data.speaker_count > 1 ? 's' : '') + ' identified';
+                                // Reconnect SSE to get the snapshot with updated speaker labels.
+                                getPort(function(p) { reconnectForUpdatedTranscript(p); });
+                            } else {
+                                // No speakers detected, just hide.
+                                if (overlayEl) overlayEl.style.display = 'none';
+                            }
                         }
                     })
                     .catch(function(){});

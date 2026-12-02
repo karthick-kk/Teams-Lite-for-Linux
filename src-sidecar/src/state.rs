@@ -31,6 +31,8 @@ pub struct AppState {
     pub diarize_ready: std::sync::atomic::AtomicBool,
     /// Current diarization status for the overlay.
     pub diarize_status: Mutex<DiarizeStatus>,
+    /// Speaker count from last diarization run (for overlay display).
+    pub diarize_speaker_count: Mutex<Option<u32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +101,7 @@ impl AppState {
             diarize_model: Mutex::new(None),
             diarize_ready: std::sync::atomic::AtomicBool::new(false),
             diarize_status: Mutex::new(DiarizeStatus::Idle),
+            diarize_speaker_count: Mutex::new(None),
         })
     }
 
