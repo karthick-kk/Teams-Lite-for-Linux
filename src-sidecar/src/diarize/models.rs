@@ -28,7 +28,7 @@ const EMBEDDING_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/down
 /// Returns the directory path on success. Idempotent: if both files already
 /// exist, returns immediately without downloading.
 pub fn ensure_diarization_models(cache_dir: &Path) -> Result<PathBuf> {
-    let model_dir = cache_dir.join("diarization");
+    let model_dir = cache_dir.to_path_buf();
     let seg_path = model_dir.join(SEGMENTATION_MODEL_FILE);
     let emb_path = model_dir.join(EMBEDDING_MODEL_FILE);
 
@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn test_ensure_returns_immediately_when_models_exist() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("diarization");
+        let dir = tmp.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(SEGMENTATION_MODEL_FILE), b"fake").unwrap();
         std::fs::write(dir.join(EMBEDDING_MODEL_FILE), b"fake").unwrap();

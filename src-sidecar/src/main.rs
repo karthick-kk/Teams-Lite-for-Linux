@@ -46,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
         let state = state.clone();
         let config = config.clone();
         tokio::task::spawn_blocking(move || {
-            let model_cache = std::path::PathBuf::from(&config.model_cache_dir);
+            let model_cache = std::path::PathBuf::from(&config.diarization_models_dir);
             match tfl_recorder::diarize::models::ensure_diarization_models(&model_cache) {
                 Ok(model_dir) => {
                     info!("Loading diarization models from {}", model_dir.display());
