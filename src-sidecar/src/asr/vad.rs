@@ -49,7 +49,7 @@ pub fn ensure_vad_model(cache_dir: &Path) -> Result<PathBuf> {
     // state tensor. We fetch from the silero-rs repo's embedded model.
     let url =
         "https://raw.githubusercontent.com/emotechlab/silero-rs/main/models/silero_vad.onnx";
-    eprintln!("[asr] Downloading Silero VAD model from {}", url);
+    tracing::info!("Downloading Silero VAD model from {}", url);
 
     let response =
         reqwest::blocking::get(url).context("Failed to fetch Silero VAD model")?;
@@ -67,8 +67,8 @@ pub fn ensure_vad_model(cache_dir: &Path) -> Result<PathBuf> {
     std::fs::write(&model_path, &bytes)
         .with_context(|| format!("Writing VAD model to {}", model_path.display()))?;
 
-    eprintln!(
-        "[asr] Silero VAD model saved to {} ({} bytes)",
+    tracing::info!(
+        "Silero VAD model saved to {} ({} bytes)",
         model_path.display(),
         bytes.len()
     );
@@ -173,34 +173,23 @@ impl VadProcessor {
 
     /// Flush any buffered speech at end of recording.
     ///
-    /// Pads the remaining resampled samples to a full window, processes them,
-    /// then resets the session. If speech was in progress (not yet ended),
-    /// the cached active speech is emitted as a final segment.
+    /// Resamples any remaining 48kHz input, pads leftover resampled samples to
+    /// a full window, processes them, then resets the session and resampler.
+    /// If speech was in progress (not yet ended), the cached active speech is
+    /// emitted as a final segment.
     pub fn flush(&mut self) -> Result<Vec<VadSegment>> {
-        // Process any remaining resampled samples (pad to window size with
-        // silence so the model gets a full 512-sample frame).
-        if !self.resampled_buf.is_empty() && self.resampled_buf.len() < VAD_WINDOW_SIZE {
+        // Resample any remaining 48kHz input before shutting down.
+        self.flush_input_buf()?;
+
+        // Process any remaining resampled samples (pad to a full window so the
+        // model gets a complete 512-sample frame).
+        if !self.resampled_buf.is_empty() {
             let mut padded = std::mem::take(&mut self.resampled_buf);
             padded.resize(VAD_WINDOW_SIZE, 0.0);
             let _ = self
                 .session
                 .process(&padded)
                 .map_err(|e| anyhow!("VAD process error: {}", e))?;
-        } else if self.resampled_buf.len() >= VAD_WINDOW_SIZE {
-            // Drain any complete windows first.
-            let segs = self.drain_windows()?;
-            if !segs.is_empty() {
-                // A SpeechEnd already fired; continue to flush remaining state.
-            }
-            // Pad and process the leftover (< one window).
-            if !self.resampled_buf.is_empty() {
-                let mut padded = std::mem::take(&mut self.resampled_buf);
-                padded.resize(VAD_WINDOW_SIZE, 0.0);
-                let _ = self
-                    .session
-                    .process(&padded)
-                    .map_err(|e| anyhow!("VAD process error: {}", e))?;
-            }
         }
 
         // silero-rs has no explicit flush. If speech is still in progress,
@@ -224,10 +213,42 @@ impl VadProcessor {
 
         // Reset so the processor can be reused for a new recording.
         self.session.reset();
+        self.resampler.reset();
         self.input_buf.clear();
         self.resampled_buf.clear();
 
         Ok(segments)
+    }
+
+    /// Resample any leftover 48kHz input through to 16kHz, including the
+    /// resampler's internal FFT tail, so nothing is dropped at end of stream.
+    fn flush_input_buf(&mut self) -> Result<()> {
+        let frames_next = self.resampler.input_frames_next();
+
+        // Pad the leftover input to a full input frame and resample it.
+        if !self.input_buf.is_empty() {
+            let mut chunk = std::mem::take(&mut self.input_buf);
+            chunk.resize(frames_next, 0.0);
+            let input = vec![chunk];
+            let resampled = self
+                .resampler
+                .process(&input, None)
+                .map_err(|e| anyhow!("Resample error: {}", e))?;
+            if let Some(r) = resampled.into_iter().next() {
+                self.resampled_buf.extend(r);
+            }
+        }
+
+        // Flush the resampler's internal FFT tail.
+        let resampled = self
+            .resampler
+            .process_partial::<Vec<f32>>(None, None)
+            .map_err(|e| anyhow!("Resample flush error: {}", e))?;
+        if let Some(r) = resampled.into_iter().next() {
+            self.resampled_buf.extend(r);
+        }
+
+        Ok(())
     }
 
     /// Drain complete 512-sample windows from `resampled_buf` through the VAD,
