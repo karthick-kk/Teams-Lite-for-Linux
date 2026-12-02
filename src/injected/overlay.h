@@ -17,6 +17,7 @@ inline const char* kOverlayJS = R"JS(
     var eventSource = null;
     var overlayEl = null;
     var timerEl = null;
+    var dotEl = null;
     var transcriptEl = null;
     var expanded = false;
     var startTime = null;
@@ -24,6 +25,8 @@ inline const char* kOverlayJS = R"JS(
     var recording = false;
     var sseRetryDelay = 1000;
     var sseRetryTimer = null;
+    var diarizing = false;
+    var diarizePollTimer = null;
 
     function getPort(cb) {
         if (port) { cb(port); return; }
@@ -133,7 +136,7 @@ inline const char* kOverlayJS = R"JS(
 
         timerEl = shadow.getElementById('tfl-timer');
         transcriptEl = panel;
-        var dotEl = shadow.getElementById('tfl-dot');
+        dotEl = shadow.getElementById('tfl-dot');
         var stopBtn = shadow.getElementById('tfl-stop');
 
         // Start polling /record/status.
@@ -164,6 +167,12 @@ inline const char* kOverlayJS = R"JS(
                                 overlayEl.style.display = 'none';
                                 if (transcriptEl) transcriptEl.innerHTML = '';
                             }
+                            // Check if diarization is starting.
+                            if (data.diarizing && !diarizing) {
+                                diarizing = true;
+                                showDiarizingState();
+                                startDiarizePoll();
+                            }
                         }
                     })
                     .catch(function(){});
@@ -180,14 +189,14 @@ inline const char* kOverlayJS = R"JS(
                 var segments = JSON.parse(e.data);
                 transcriptEl.innerHTML = '';
                 segments.forEach(function(seg) {
-                    addTranscriptLine(seg.start, seg.text);
+                    addTranscriptLine(seg.start, seg.text, seg.speaker);
                 });
             } catch(err) {}
         });
         eventSource.addEventListener('segment', function(e) {
             try {
                 var seg = JSON.parse(e.data);
-                addTranscriptLine(seg.start, seg.text);
+                addTranscriptLine(seg.start, seg.text, seg.speaker);
             } catch(err) {}
         });
         eventSource.onerror = function() {
@@ -214,7 +223,52 @@ inline const char* kOverlayJS = R"JS(
         sseRetryDelay = 1000;
     }
 
-    function addTranscriptLine(start, text) {
+    function startDiarizePoll() {
+        if (diarizePollTimer) clearInterval(diarizePollTimer);
+        diarizePollTimer = setInterval(function() {
+            getPort(function(p) {
+                if (!p) return;
+                fetch('http://127.0.0.1:'+p+'/record/status')
+                    .then(function(r){return r.json();})
+                    .then(function(data) {
+                        if (data.diarizing && !diarizing) {
+                            diarizing = true;
+                            showDiarizingState();
+                        } else if (!data.diarizing && diarizing) {
+                            diarizing = false;
+                            clearInterval(diarizePollTimer);
+                            diarizePollTimer = null;
+                            // Reload transcript to get speaker labels.
+                            reconnectForUpdatedTranscript(p);
+                        }
+                    })
+                    .catch(function(){});
+            });
+        }, 2000);
+    }
+
+    function showDiarizingState() {
+        if (!overlayEl) return;
+        overlayEl.style.display = '';
+        if (dotEl) {
+            dotEl.style.background = '#f5a623'; // amber
+            dotEl.style.animation = 'none';
+        }
+        if (timerEl) timerEl.textContent = 'Processing speakers...';
+    }
+
+    function reconnectForUpdatedTranscript(p) {
+        // Reconnect SSE to get the snapshot with updated speaker labels.
+        connectSSE(p);
+        // After a brief delay to receive the snapshot, hide the overlay.
+        setTimeout(function() {
+            if (!diarizing) {
+                overlayEl.style.display = 'none';
+            }
+        }, 5000);
+    }
+
+    function addTranscriptLine(start, text, speaker) {
         var line = document.createElement('div');
         line.className = 'line';
         var ts = document.createElement('span');
@@ -222,7 +276,11 @@ inline const char* kOverlayJS = R"JS(
         ts.textContent = formatTime(start);
         var txt = document.createElement('span');
         txt.className = 'txt';
-        txt.textContent = text;
+        if (speaker && speaker !== 'mixed') {
+            txt.textContent = speaker + ': ' + text;
+        } else {
+            txt.textContent = text;
+        }
         line.appendChild(ts);
         line.appendChild(txt);
         transcriptEl.appendChild(line);
