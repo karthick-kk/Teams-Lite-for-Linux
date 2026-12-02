@@ -20,11 +20,11 @@ use tower_http::cors::CorsLayer;
 use crate::asr::vad::{ensure_vad_model, VadProcessor};
 use crate::asr::worker;
 use crate::recording::RecordingSession;
-use crate::state::AppState;
+use crate::state::{AppState, DiarizeStatus, SidecarConfig};
 use crate::store::index;
 use crate::store::metadata::{self, Metadata, RecordingStatus};
 use crate::store::paths;
-use crate::transcript::TranscriptStore;
+use crate::transcript::{TranscriptSegment, TranscriptStore};
 
 /// Request body for `POST /record/start`.
 #[derive(Deserialize)]
@@ -203,15 +203,36 @@ async fn record_stop(
             .stop(&config)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
-        // The session was dropped (and with it the asr_sender, which ends the
-        // ASR worker thread). Clear the transcript store so the SSE endpoint
-        // returns 204 while idle. The persisted transcripts.json remains on disk.
-        *state_clone.transcript_store.lock().unwrap() = None;
+        // Determine if diarization should run.
+        let should_diarize = config.speaker_identification && state_clone.is_diarize_ready();
+
+        if should_diarize {
+            // Keep the transcript store alive during diarization so the
+            // overlay can receive updated segments via SSE.
+            // Set status to Processing.
+            *state_clone.diarize_status.lock().unwrap() =
+                crate::state::DiarizeStatus::Processing;
+
+            let state_for_diarize = state_clone.clone();
+            let config_for_diarize = config.clone();
+            let folder_clone = folder.clone();
+            let meeting_id_clone = meeting_id.clone();
+
+            // Spawn diarization as a separate blocking task (fire-and-forget).
+            // The HTTP response returns immediately.
+            tokio::task::spawn_blocking(move || {
+                run_diarization(state_for_diarize, config_for_diarize, &folder_clone, &meeting_id_clone);
+            });
+        } else {
+            // Clear the transcript store immediately (no diarization).
+            *state_clone.transcript_store.lock().unwrap() = None;
+        }
 
         Ok::<_, (StatusCode, String)>(json!({
             "meeting_id": meeting_id,
             "folder": folder.to_string_lossy(),
             "duration_seconds": duration,
+            "diarizing": should_diarize,
         }))
     })
     .await
@@ -220,8 +241,152 @@ async fn record_stop(
     Ok(Json(result))
 }
 
+/// Run diarization on a completed recording.
+///
+/// This function runs in a `spawn_blocking` context. It:
+/// 1. Decodes recording.ogg → 16kHz PCM
+/// 2. Runs the diarizer
+/// 3. Maps speaker labels to transcript segments by timestamp overlap
+/// 4. Calls TranscriptStore::update_speakers to persist + broadcast
+/// 5. Updates metadata.json with speaker_count
+/// 6. Clears the transcript store
+fn run_diarization(
+    state: Arc<AppState>,
+    config: SidecarConfig,
+    folder: &Path,
+    _meeting_id: &str,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // 1. Decode recording.ogg → 16kHz PCM.
+        let ogg_path = folder.join("recording.ogg");
+        let samples = match crate::diarize::decode::decode_ogg_to_pcm(&ogg_path) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("Diarization: OGG decode failed: {}", e);
+                return;
+            }
+        };
+
+        if samples.is_empty() {
+            tracing::info!("Diarization: no audio samples, skipping");
+            return;
+        }
+
+        // 2. Run the diarizer.
+        let diarizer = {
+            let guard = state.diarize_model.lock().unwrap();
+            match guard.clone() {
+                Some(d) => d,
+                None => {
+                    tracing::warn!("Diarization: model not available");
+                    return;
+                }
+            }
+        };
+
+        let speaker_segments = match diarizer.diarize(&samples, 16000) {
+            Ok(segs) => segs,
+            Err(e) => {
+                tracing::warn!("Diarization failed: {}", e);
+                return;
+            }
+        };
+
+        if speaker_segments.is_empty() {
+            tracing::info!("Diarization: no speakers detected");
+            // Still clear the store.
+            *state.diarize_status.lock().unwrap() =
+                crate::state::DiarizeStatus::Complete;
+            *state.transcript_store.lock().unwrap() = None;
+            return;
+        }
+
+        // 3. Map speaker labels to transcript segments by timestamp overlap.
+        let transcript_path = folder.join("transcripts.json");
+        let transcript_segments = TranscriptStore::load(&transcript_path).unwrap_or_default();
+
+        let assignments = map_speakers_to_transcripts(&speaker_segments, &transcript_segments);
+
+        // 4. Update transcripts.
+        if let Some(store) = state.transcript_store.lock().unwrap().clone() {
+            if let Err(e) = store.update_speakers(&assignments, &transcript_path) {
+                tracing::warn!("Diarization: failed to update transcripts: {}", e);
+            }
+        }
+
+        // 5. Update metadata.json with speaker_count.
+        let speaker_count = speaker_segments
+            .iter()
+            .map(|s| s.speaker)
+            .max()
+            .map(|m| m as u32 + 1)
+            .unwrap_or(0);
+
+        let meta_path = folder.join("metadata.json");
+        if let Ok(mut meta) = crate::store::metadata::Metadata::read(&meta_path) {
+            meta.speaker_count = Some(speaker_count);
+            let _ = meta.write_atomic(&meta_path);
+        }
+
+        // Update index too.
+        if let Ok(mut idx) = crate::store::index::Index::load(&config.recording_dir) {
+            for entry in idx.entries.iter_mut() {
+                if folder.to_string_lossy().ends_with(&entry.folder) {
+                    entry.speaker_count = Some(speaker_count);
+                }
+            }
+            let _ = idx.write_atomic(&config.recording_dir);
+        }
+
+        tracing::info!(
+            "Diarization complete: {} speaker(s), {} assignments",
+            speaker_count,
+            assignments.len()
+        );
+    }));
+
+    if result.is_err() {
+        tracing::error!("Diarization panicked");
+    }
+
+    // 6. Clear the transcript store and set status to Complete.
+    *state.diarize_status.lock().unwrap() = crate::state::DiarizeStatus::Complete;
+    *state.transcript_store.lock().unwrap() = None;
+}
+
+/// Map speaker segments to transcript segments by timestamp overlap.
+///
+/// For each transcript segment, find the speaker segment with the longest
+/// time overlap and assign that speaker's label.
+fn map_speakers_to_transcripts(
+    speaker_segments: &[crate::diarize::SpeakerSegment],
+    transcript_segments: &[TranscriptSegment],
+) -> Vec<(usize, String)> {
+    transcript_segments
+        .iter()
+        .filter_map(|ts| {
+            // Find the speaker segment with the longest overlap.
+            let mut best_speaker: Option<usize> = None;
+            let mut best_overlap = 0.0f32;
+
+            for ss in speaker_segments {
+                let overlap = (ts.end.min(ss.end) - ts.start.max(ss.start)).max(0.0);
+                if overlap > best_overlap {
+                    best_overlap = overlap;
+                    best_speaker = Some(ss.speaker);
+                }
+            }
+
+            best_speaker.map(|sp| {
+                (ts.id, format!("speaker_{:02}", sp))
+            })
+        })
+        .collect()
+}
+
 async fn record_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let guard = state.recording.lock().unwrap();
+    let diarize_status = state.diarize_status.lock().unwrap().clone();
     match &*guard {
         Some(session) => {
             let elapsed = (chrono::Utc::now() - session.started_at()).num_seconds();
@@ -230,9 +395,17 @@ async fn record_status(State(state): State<Arc<AppState>>) -> Json<Value> {
                 "started_at": session.started_at().to_rfc3339(),
                 "elapsed_seconds": elapsed,
                 "meeting_id": session.meeting_id(),
+                "diarizing": matches!(diarize_status, DiarizeStatus::Processing),
             }))
         }
-        None => Json(json!({"recording": false})),
+        None => {
+            // Check diarization status even when not recording.
+            let diarizing = matches!(diarize_status, DiarizeStatus::Processing);
+            Json(json!({
+                "recording": false,
+                "diarizing": diarizing,
+            }))
+        }
     }
 }
 

@@ -1,5 +1,6 @@
 use tfl_recorder::api;
 use tfl_recorder::asr::model::ParakeetModel;
+use tfl_recorder::diarize::Diarizer;
 use tfl_recorder::state::{AppState, SidecarConfig};
 use tracing::info;
 
@@ -35,6 +36,36 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     tracing::warn!("Parakeet model load failed (ASR disabled): {}", e);
+                }
+            }
+        });
+    }
+
+    // Load diarization models in background (same pattern as Parakeet).
+    {
+        let state = state.clone();
+        let config = config.clone();
+        tokio::task::spawn_blocking(move || {
+            let model_cache = std::path::PathBuf::from(&config.model_cache_dir);
+            match tfl_recorder::diarize::models::ensure_diarization_models(&model_cache) {
+                Ok(model_dir) => {
+                    info!("Loading diarization models from {}", model_dir.display());
+                    match Diarizer::new(&model_dir) {
+                        Ok(diarizer) => {
+                            info!("Diarization models loaded successfully");
+                            *state.diarize_model.lock().unwrap() =
+                                Some(std::sync::Arc::new(diarizer));
+                            state
+                                .diarize_ready
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            tracing::warn!("Diarization model load failed (speaker ID disabled): {}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Diarization models unavailable (speaker ID disabled): {}", e);
                 }
             }
         });

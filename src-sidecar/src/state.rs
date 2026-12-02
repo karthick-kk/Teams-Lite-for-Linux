@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::asr::model::ParakeetModel;
+use crate::diarize::Diarizer;
 use crate::transcript::TranscriptStore;
 
 /// Global application state shared across axum handlers.
@@ -24,6 +25,12 @@ pub struct AppState {
     pub models_ready: std::sync::atomic::AtomicBool,
     /// Transcript store for the current recording (None when idle).
     pub transcript_store: Mutex<Option<Arc<TranscriptStore>>>,
+    /// Loaded diarization model (None if not loaded / unavailable).
+    pub diarize_model: Mutex<Option<Arc<Diarizer>>>,
+    /// Whether the diarization model is loaded and ready.
+    pub diarize_ready: std::sync::atomic::AtomicBool,
+    /// Current diarization status for the overlay.
+    pub diarize_status: Mutex<DiarizeStatus>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,6 +43,20 @@ pub struct SidecarConfig {
     /// Directory for caching downloaded models (e.g. silero_vad.onnx).
     /// Default: ~/.cache/tfl/models
     pub model_cache_dir: String,
+    /// Directory for diarization models.
+    /// Default: ~/.cache/tfl/diarization
+    pub diarization_models_dir: String,
+    /// Whether speaker identification is enabled (tray toggle).
+    pub speaker_identification: bool,
+}
+
+/// Diarization status for the overlay.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiarizeStatus {
+    Idle,
+    Processing,
+    Complete,
 }
 
 impl Default for SidecarConfig {
@@ -51,11 +72,18 @@ impl Default for SidecarConfig {
         });
         let model_cache_dir = std::env::var("TFL_MODEL_CACHE_DIR")
             .unwrap_or_else(|_| format!("{}/.cache/tfl/models", home));
+        let diarization_models_dir = std::env::var("TFL_DIARIZATION_MODELS_DIR")
+            .unwrap_or_else(|_| format!("{}/.cache/tfl/diarization", home));
+        let speaker_identification = std::env::var("TFL_SPEAKER_IDENTIFICATION")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(true);
         Self {
             recording_dir,
             sample_rate: 48000,
             asr_models_dir,
             model_cache_dir,
+            diarization_models_dir,
+            speaker_identification,
         }
     }
 }
@@ -68,10 +96,17 @@ impl AppState {
             asr_model: Mutex::new(None),
             models_ready: std::sync::atomic::AtomicBool::new(false),
             transcript_store: Mutex::new(None),
+            diarize_model: Mutex::new(None),
+            diarize_ready: std::sync::atomic::AtomicBool::new(false),
+            diarize_status: Mutex::new(DiarizeStatus::Idle),
         })
     }
 
     pub fn is_models_ready(&self) -> bool {
         self.models_ready.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn is_diarize_ready(&self) -> bool {
+        self.diarize_ready.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
