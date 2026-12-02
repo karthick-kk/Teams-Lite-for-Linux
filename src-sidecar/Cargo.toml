@@ -26,6 +26,9 @@ uuid = { version = "1", features = ["v4"] }
 # Phase 2+ deps — listed now so cargo resolves once
 reqwest = { version = "0.12", features = ["json", "blocking"] }
 
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+
 # ASR (Phase 2)
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["download-binaries", "half", "std", "ndarray"] }
 ndarray = "0.16"
