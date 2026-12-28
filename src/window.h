@@ -52,10 +52,34 @@ class TflBrowserViewDelegate : public CefBrowserViewDelegate {
 public:
     explicit TflBrowserViewDelegate(const TflConfig& config);
 
-    // Called when a popup BrowserView is created (e.g. OAuth popups)
+    // Called when a popup BrowserView is created (e.g. OAuth popups, or the
+    // Document Picture-in-Picture meeting window). Returning false lets CEF
+    // create a default CefWindow; we return true and parent the view ourselves
+    // so OAuth popups get the full TFL window+tray, while the Document-PiP
+    // compact window gets a lightweight frameless always-on-top window.
     bool OnPopupBrowserViewCreated(CefRefPtr<CefBrowserView> browser_view,
                                    CefRefPtr<CefBrowserView> popup_browser_view,
                                    bool is_devtools) override;
+
+    // --- Document Picture-in-Picture ---
+    // Microsoft Teams renders its compact "meeting pop-out" window via the
+    // Document Picture-in-Picture API (documentPictureInPicture.requestWindow()).
+    // CEF surfaces that as a popup with disposition CEF_WOD_NEW_PICTURE_IN_PICTURE
+    // and creates a default window for it; these hooks configure that window.
+    // Returning true makes the PiP window frameless (Teams' content supplies its
+    // own drag regions and controls).
+    bool UseFramelessWindowForPictureInPicture(
+        CefRefPtr<CefBrowserView> browser_view) override { return true; }
+
+    // Let Teams move/resize the compact window via JS (moveTo/resizeTo) without
+    // requiring a fresh user gesture — the PiP window is repositioned on open.
+    bool AllowMoveForPictureInPicture(
+        CefRefPtr<CefBrowserView> browser_view) override { return true; }
+
+    // Teams opens the compact window on navigation/tab-switch, not from a direct
+    // user click, so allow it without user activation.
+    bool AllowPictureInPictureWithoutUserActivation(
+        CefRefPtr<CefBrowserView> browser_view) override { return true; }
 
 private:
     TflConfig config_;

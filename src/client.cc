@@ -4,6 +4,7 @@
 #include "notifications.h"
 #include "theme.h"
 #include "sidecar.h"
+#include "popup_classify.h"
 #include "injected/call-detector.h"
 #include "injected/overlay.h"
 #include "injected/history.h"
@@ -91,6 +92,31 @@ static bool is_teams_domain(const std::string& url) {
            domain_matches(host, ".office365.com") ||
            domain_matches(host, ".sharepoint.com") ||
            domain_matches(host, ".onmicrosoft.com");
+}
+
+// Outcome of classifying a popup request in OnBeforePopup.
+// (Definition lives in popup_classify.h so it can be unit-tested without CEF.)
+using tfl::PopupAction;
+
+// Classify a popup by disposition + target URL. Thin CEF-aware wrapper around
+// the pure tfl::classify_popup in popup_classify.h: translates the CEF
+// disposition enum into the bool the pure function expects.
+//
+// - Document Picture-in-Picture: disposition CEF_WOD_NEW_PICTURE_IN_PICTURE.
+//   Microsoft Teams renders its compact "meeting pop-out" here; the window
+//   loads about:blank and Teams moves its call controls into it. This must be
+//   allowed in-app — cancelling it (the old behavior, because about:blank
+//   fails is_teams_domain) makes the meeting view vanish while call audio
+//   continues in the main page.
+// - about:blank opened by a Teams page: treated as PiP too (the disposition
+//   is the primary signal, but about:blank is a safe fallback for CEF builds
+//   that don't surface the dedicated disposition).
+// - Teams-domain popups (OAuth/login): allowed in-app.
+// - Everything else: opened in the default browser.
+inline PopupAction classify_popup(cef_window_open_disposition_t disposition,
+                                  const std::string& target_url) {
+    bool is_document_pip = (disposition == CEF_WOD_NEW_PICTURE_IN_PICTURE);
+    return tfl::classify_popup(is_document_pip, target_url, is_teams_domain(target_url));
 }
 
 // Handler for JS->C++ notification messages via cefQuery
@@ -421,9 +447,11 @@ bool TflClient::OnBeforePopup(
     bool* no_javascript_access) {
 
     std::string url = target_url.ToString();
-    fprintf(stderr, "[tfl] OnBeforePopup: host=%s url=%s (gesture=%d)\n", get_hostname(url).c_str(), url.substr(0, 120).c_str(), user_gesture);
+    fprintf(stderr, "[tfl] OnBeforePopup: host=%s url=%s disposition=%d (gesture=%d)\n",
+            get_hostname(url).c_str(), url.substr(0, 120).c_str(),
+            static_cast<int>(target_disposition), user_gesture);
 
-    // Detect Teams safelinks — extract the real URL and open externally
+    // Detect Teams safelinks — extract the real URL and open externally.
     std::string host = get_hostname(url);
     if (host.find("teams.cdn.office.net") != std::string::npos &&
         url.find("safelinks") != std::string::npos) {
@@ -458,14 +486,17 @@ bool TflClient::OnBeforePopup(
         }
     }
 
-    // Teams-internal popups (OAuth, etc.) — allow in CEF
-    if (is_teams_domain(url)) {
-        return false;
+    // Classify the popup: Document-PiP (disposition CEF_WOD_NEW_PICTURE_IN_PICTURE,
+    // or about:blank) and Teams-domain popups (OAuth/login) are allowed in-app;
+    // everything else goes to the system browser.
+    switch (classify_popup(target_disposition, url)) {
+        case PopupAction::AllowInApp:
+            return false;  // let CEF create the popup
+        case PopupAction::OpenExternal:
+            open_url_external(url);
+            return true;  // cancel popup
     }
-
-    // Other external links — open in default browser
-    open_url_external(url);
-    return true;  // cancel popup
+    return false;  // unreachable
 }
 
 // --- Context Menu ---

@@ -5,6 +5,60 @@
 #include "config.h"
 #include <cstdio>
 
+// --- TflPipWindowDelegate ---
+//
+// Lightweight window delegate for the Document Picture-in-Picture compact
+// meeting window. Unlike TflWindowDelegate it does NOT init the system tray
+// (the tray is global and must belong to the main window only — re-initializing
+// it for a popup clobbers the main window's tray, and OnWindowDestroyed would
+// then shut the tray down). It is always-on-top, frameless, and remembers no
+// window state. Closing it just hides/destroys the PiP window.
+class TflPipWindowDelegate : public CefWindowDelegate {
+public:
+    explicit TflPipWindowDelegate(CefRefPtr<CefBrowserView> browser_view)
+        : browser_view_(browser_view) {}
+
+    void OnWindowCreated(CefRefPtr<CefWindow> window) override {
+        window->AddChildView(browser_view_);
+        // Compact, always-on-top floating window — the Teams PiP content
+        // provides its own controls and drag regions.
+        window->SetAlwaysOnTop(true);
+        window->Show();
+        browser_view_->RequestFocus();
+        fprintf(stderr, "[tfl] Picture-in-Picture window created\n");
+    }
+
+    void OnWindowDestroyed(CefRefPtr<CefWindow> window) override {
+        browser_view_ = nullptr;
+        fprintf(stderr, "[tfl] Picture-in-Picture window destroyed\n");
+    }
+
+    bool CanClose(CefRefPtr<CefWindow> window) override { return true; }
+
+    bool IsFrameless(CefRefPtr<CefWindow> window) override { return true; }
+
+    CefRect GetInitialBounds(CefRefPtr<CefWindow> window) override {
+        // Default compact size; Teams will resize via JS (AllowMoveForPictureInPicture).
+        return CefRect(0, 0, 400, 300);
+    }
+
+    bool GetLinuxWindowProperties(CefRefPtr<CefWindow> window,
+                                  CefLinuxWindowProperties& properties) override {
+        // Distinct app id so the compositor treats the PiP window as its own
+        // surface (always-on-top, no taskbar grouping confusion with main).
+        CefString(&properties.wayland_app_id) = "tfl-pip";
+        CefString(&properties.wm_class_class) = "tfl-pip";
+        CefString(&properties.wm_class_name) = "tfl-pip";
+        return true;
+    }
+
+private:
+    CefRefPtr<CefBrowserView> browser_view_;
+
+    IMPLEMENT_REFCOUNTING(TflPipWindowDelegate);
+    DISALLOW_COPY_AND_ASSIGN(TflPipWindowDelegate);
+};
+
 // --- TflWindowDelegate ---
 
 TflWindowDelegate::TflWindowDelegate(CefRefPtr<CefBrowserView> browser_view,
@@ -105,8 +159,35 @@ bool TflBrowserViewDelegate::OnPopupBrowserViewCreated(
     CefRefPtr<CefBrowserView> browser_view,
     CefRefPtr<CefBrowserView> popup_browser_view,
     bool is_devtools) {
-    // Create a new window for popups (OAuth login windows)
-    CefWindow::CreateTopLevelWindow(
-        new TflWindowDelegate(popup_browser_view, config_));
+    if (is_devtools) {
+        // DevTools — default window is fine.
+        return false;
+    }
+
+    // Distinguish the Document Picture-in-Picture compact meeting window from
+    // an OAuth/login popup. The PiP window loads about:blank (Teams populates
+    // it by moving DOM nodes in); OAuth popups navigate to a login URL. By the
+    // time this callback runs the popup browser exists, so inspect its URL.
+    bool is_pip = false;
+    if (popup_browser_view) {
+        CefRefPtr<CefBrowser> popup_browser = popup_browser_view->GetBrowser();
+        if (popup_browser) {
+            CefRefPtr<CefFrame> main = popup_browser->GetMainFrame();
+            if (main) {
+                std::string url = main->GetURL().ToString();
+                is_pip = (url == "about:blank" || url.empty());
+            }
+        }
+    }
+
+    if (is_pip) {
+        // Compact, frameless, always-on-top, no tray.
+        CefWindow::CreateTopLevelWindow(
+            new TflPipWindowDelegate(popup_browser_view));
+    } else {
+        // OAuth / login popups — full TFL window with tray.
+        CefWindow::CreateTopLevelWindow(
+            new TflWindowDelegate(popup_browser_view, config_));
+    }
     return true;
 }
