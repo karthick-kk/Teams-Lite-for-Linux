@@ -113,7 +113,7 @@ static const char* kBootstrapHead = R"JS(
                     roots.push(app[k]);
                 }
             });
-            var queue = roots.filter(Boolean);
+            var queue = roots.filter(function(r, i) { return r && roots.indexOf(r) === i; });
             var seen = 0;
             while (queue.length && seen < 600) {
                 var f = queue.shift();
@@ -142,8 +142,11 @@ static const char* kBootstrapHead = R"JS(
     var want = 'active';
     var timer = null;
 
+    var trackerFound = false;
+
     function tryApply() {
         var tracker = findTracker();
+        trackerFound = !!tracker;
         return tracker ? apply(tracker, want) : false;
     }
 
@@ -162,7 +165,9 @@ static const char* kBootstrapHead = R"JS(
                 clearInterval(timer);
                 timer = null;
             } else if (tries >= 60) {
-                console.log('[tfl] Teams idle tracker not found, leaving native presence');
+                console.log(trackerFound
+                    ? '[tfl] Teams idle tracker call failed'
+                    : '[tfl] Teams idle tracker not found, leaving native presence');
                 clearInterval(timer);
                 timer = null;
             }

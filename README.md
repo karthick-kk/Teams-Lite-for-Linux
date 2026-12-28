@@ -169,7 +169,7 @@ Config file: `~/.config/tfl/config` (created on first run)
 # Screen share audio (enable only if you have no mic echo)
 # screen_share_audio = false
 
-# Idle timeout (seconds before "Away" override kicks in)
+# Idle timeout (seconds of inactivity before reporting "Away")
 # idle_timeout = 300
 
 # BlackBox — automatic meeting recording
