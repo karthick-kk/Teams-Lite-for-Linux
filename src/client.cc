@@ -688,7 +688,7 @@ void TflClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
     std::string url = frame->GetURL().ToString();
     if (!is_teams_domain(url)) return;
 
-    // Inject visibility override to prevent "Away" status when window is unfocused
+    // Install the Teams idle-tracker driver that reports real idle/active state
     frame->ExecuteJavaScript(idle_get_bootstrap_js(), url, 0);
 
     // Inject theme CSS (before custom.css so user overrides win)

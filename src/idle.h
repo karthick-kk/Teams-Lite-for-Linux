@@ -22,9 +22,3 @@ bool is_screen_locked();
 // JS to inject on page load: installs the Teams idle-tracker driver and applies
 // the current state. Retries while the React tree mounts; never touches Page Visibility.
 const char* idle_get_bootstrap_js();
-
-// JS to inject: tell Teams' idle tracker the user is active.
-const char* idle_get_active_js();
-
-// JS to inject: tell Teams' idle tracker the user is idle (Away).
-const char* idle_get_idle_js();

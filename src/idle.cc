@@ -94,14 +94,11 @@ bool is_screen_locked() {
 
 // --- JS snippets ---
 
-// Defines window.__tfl_applyIdle(state). Teams' own idle tracker lives in React
-// internals (coreServices.clientState._idleTracker) and may not be mounted at
-// load end, so the last requested state is kept and retried until the tracker
-// shows up. Page Visibility and input events are never touched.
+// The Teams idle tracker is in React internals and may not be mounted at load
+// end, so the requested state is retried. Page Visibility is left untouched.
 static const char* kBootstrapHead = R"JS(
 (function() {
-    if (window.__tfl_applyIdle) return;
-
+    if (!window.__tfl_applyIdle) {
     function findTracker() {
         try {
             var app = document.getElementById('app');
@@ -152,7 +149,10 @@ static const char* kBootstrapHead = R"JS(
 
     window.__tfl_applyIdle = function(state) {
         want = state;
-        if (tryApply()) return;
+        if (tryApply()) {
+            if (timer) { clearInterval(timer); timer = null; }
+            return;
+        }
         if (timer) return;
         var tries = 0;
         timer = setInterval(function() {
@@ -168,6 +168,7 @@ static const char* kBootstrapHead = R"JS(
             }
         }, 1000);
     };
+    }
 )JS";
 
 static const char* kBootstrapTail = R"JS(
@@ -189,29 +190,22 @@ const char* idle_get_bootstrap_js() {
     return js.c_str();
 }
 
-const char* idle_get_active_js() {
-    return kActiveJS;
-}
-
-const char* idle_get_idle_js() {
-    return kIdleJS;
-}
-
 // --- Idle monitor timer ---
 
 static gboolean idle_check_cb(gpointer) {
     if (s_idle_timeout_sec <= 0 || !s_js_callback) return G_SOURCE_CONTINUE;
 
     int idle_sec = get_system_idle_seconds();
+    if (idle_sec < 0) return G_SOURCE_CONTINUE;
     bool locked = is_screen_locked();
-    bool should_be_active = (idle_sec >= 0) && (idle_sec < s_idle_timeout_sec) && !locked;
+    bool should_be_active = (idle_sec < s_idle_timeout_sec) && !locked;
 
     if (s_active && !should_be_active) {
-        fprintf(stderr, "[tfl] User idle (%ds) or locked — signaling Away\n", idle_sec);
+        fprintf(stderr, "[tfl] User idle (%ds) or locked, signaling Away\n", idle_sec);
         s_js_callback(kIdleJS);
         s_active = false;
     } else if (!s_active && should_be_active) {
-        fprintf(stderr, "[tfl] User active again — signaling Available\n");
+        fprintf(stderr, "[tfl] User active again, signaling Available\n");
         s_js_callback(kActiveJS);
         s_active = true;
     }
@@ -225,7 +219,7 @@ void idle_monitor_start(int idle_timeout_sec, IdleJsCallback js_callback) {
     s_active = true;
 
     if (idle_timeout_sec <= 0) {
-        fprintf(stderr, "[tfl] Idle monitor disabled (idle_timeout = 0) — native presence\n");
+        fprintf(stderr, "[tfl] Idle monitor disabled (idle_timeout = 0), native presence\n");
         return;
     }
 

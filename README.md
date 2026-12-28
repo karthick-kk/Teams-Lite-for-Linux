@@ -32,7 +32,7 @@ TFL includes **BlackBox**, a built-in meeting recorder that automatically captur
 - **Desktop notifications** — native libnotify notifications on new messages, click to show window
 - **Badge count** — parses unread count from page title, updates tray tooltip
 - **Downloads** — auto-saves to `~/Downloads` without dialog
-- **Idle override** — injects JS to prevent false "Away" status when window is unfocused
+- **Idle presence** — drives the Teams idle tracker to report real idle/active presence
 - **Theming** — built-in themes (Yaru Dark, Catppuccin Mocha) via tray menu or config
 - **VAAPI** — hardware video decode/encode (toggleable via tray or config)
 - **External links** — opens non-Teams URLs in default browser via xdg-open
@@ -255,7 +255,7 @@ tfl/
 │   ├── sidecar.h/cc                        # Sidecar process launch + port discovery
 │   ├── notifications.h/cc                  # Desktop notifications
 │   ├── theme.h/cc                          # CSS theme injection
-│   ├── idle.h/cc                           # Idle/visibility override
+│   ├── idle.h/cc                           # Idle presence driver
 │   ├── openh264.h/cc                       # Runtime OpenH264 downloader
 │   └── injected/                           # In-page JavaScript (injected via CEF)
 │       ├── overlay.h                       # BlackBox pill + live transcript
