@@ -39,6 +39,14 @@ void TflApp::OnBeforeCommandLineProcessing(
     // OnBeforeBrowse, so no non-Teams page ever loads here. Disabling
     // web security is safe and necessary for the injected recorder JS
     // to reach the local sidecar.
+    //
+    // Chromium 158+ logs "Web security may only be disabled if '--user-data-dir'
+    // is also specified with a non-default value" whenever --disable-web-security
+    // is set without an explicit --user-data-dir, and a future patch may turn
+    // that into a hard abort. Point --user-data-dir at the same cache dir CEF
+    // already uses (settings.root_cache_path) so the profile/cookies stay in
+    // one place and the requirement is satisfied.
+    command_line->AppendSwitchWithValue("user-data-dir", config_.cache_dir);
     command_line->AppendSwitch("disable-web-security");
 
     // Feature flags: Wayland, PipeWire, VAAPI, echo cancellation
