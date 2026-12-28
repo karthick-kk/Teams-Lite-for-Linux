@@ -689,7 +689,7 @@ void TflClient::OnLoadEnd(CefRefPtr<CefBrowser> browser,
     if (!is_teams_domain(url)) return;
 
     // Inject visibility override to prevent "Away" status when window is unfocused
-    frame->ExecuteJavaScript(idle_get_visibility_override_js(), url, 0);
+    frame->ExecuteJavaScript(idle_get_bootstrap_js(), url, 0);
 
     // Inject theme CSS (before custom.css so user overrides win)
     if (config_.theme != "none" && !config_.theme.empty()) {

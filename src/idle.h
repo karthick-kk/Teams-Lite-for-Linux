@@ -6,7 +6,7 @@
 using IdleJsCallback = std::function<void(const char* js)>;
 
 // Start the idle activity monitor.
-// idle_timeout_sec: seconds of inactivity before pausing the override (0 = never pause).
+// idle_timeout_sec: seconds of inactivity before reporting Away (0 = never).
 // js_callback: called on the main thread to inject JS into the Teams frame.
 void idle_monitor_start(int idle_timeout_sec, IdleJsCallback js_callback);
 
@@ -19,8 +19,12 @@ int get_system_idle_seconds();
 // Check if the screen is locked (via freedesktop/GNOME ScreenSaver DBus).
 bool is_screen_locked();
 
-// JS to inject: override Page Visibility API so Teams thinks window is always visible.
-const char* idle_get_visibility_override_js();
+// JS to inject on page load: installs the Teams idle-tracker driver and applies
+// the current state. Retries while the React tree mounts; never touches Page Visibility.
+const char* idle_get_bootstrap_js();
 
-// JS to inject: restore native visibility state so Teams can detect inactivity.
-const char* idle_get_visibility_restore_js();
+// JS to inject: tell Teams' idle tracker the user is active.
+const char* idle_get_active_js();
+
+// JS to inject: tell Teams' idle tracker the user is idle (Away).
+const char* idle_get_idle_js();

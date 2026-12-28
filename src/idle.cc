@@ -1,13 +1,14 @@
 #include "idle.h"
 #include <gio/gio.h>
 #include <cstdio>
+#include <string>
 #include <utility>
 
 // --- Module state ---
 static int s_idle_timeout_sec = 0;
 static IdleJsCallback s_js_callback;
 static guint s_timer_id = 0;
-static bool s_override_active = true;  // starts active (injected on page load)
+static bool s_active = true;  // starts active (bootstrap applies it on page load)
 
 // --- DBus helpers ---
 
@@ -93,73 +94,107 @@ bool is_screen_locked() {
 
 // --- JS snippets ---
 
-static const char* kVisibilityOverrideJS = R"JS(
+// Defines window.__tfl_applyIdle(state). Teams' own idle tracker lives in React
+// internals (coreServices.clientState._idleTracker) and may not be mounted at
+// load end, so the last requested state is kept and retried until the tracker
+// shows up. Page Visibility and input events are never touched.
+static const char* kBootstrapHead = R"JS(
 (function() {
-    // Clear any previous restore state
-    if (window.__tfl_mousemove_interval) {
-        clearInterval(window.__tfl_mousemove_interval);
+    if (window.__tfl_applyIdle) return;
+
+    function findTracker() {
+        try {
+            var app = document.getElementById('app');
+            if (!app) return null;
+            var roots = [];
+            if (app._reactRootContainer) {
+                var rc = app._reactRootContainer;
+                roots.push(rc._internalRoot ? rc._internalRoot.current : rc.current);
+            }
+            Object.keys(app).forEach(function(k) {
+                if (k.indexOf('__reactContainer$') === 0 || k.indexOf('__reactFiber$') === 0) {
+                    roots.push(app[k]);
+                }
+            });
+            var queue = roots.filter(Boolean);
+            var seen = 0;
+            while (queue.length && seen < 600) {
+                var f = queue.shift();
+                seen++;
+                var cs = f.memoizedProps && f.memoizedProps.coreServices;
+                if (cs && cs.clientState && cs.clientState._idleTracker) {
+                    return cs.clientState._idleTracker;
+                }
+                if (f.child) queue.push(f.child);
+                if (f.sibling) queue.push(f.sibling);
+            }
+        } catch (e) {}
+        return null;
     }
 
-    // Override document.hidden and document.visibilityState
-    Object.defineProperty(document, 'hidden', {
-        get: function() { return false; },
-        configurable: true
-    });
-    Object.defineProperty(document, 'visibilityState', {
-        get: function() { return 'visible'; },
-        configurable: true
-    });
-
-    // Suppress visibilitychange events from firing
-    if (!window.__tfl_visibility_suppressor) {
-        window.__tfl_visibility_suppressor = function(e) {
-            e.stopImmediatePropagation();
-        };
-        document.addEventListener('visibilitychange', window.__tfl_visibility_suppressor, true);
+    function apply(tracker, state) {
+        try {
+            if (state === 'idle') tracker.transitionToIdle();
+            else tracker.handleMonitoredWindowEvent();
+            return true;
+        } catch (e) {
+            return false;
+        }
     }
 
-    // Periodically dispatch a fake mousemove to keep Teams "active"
-    window.__tfl_mousemove_interval = setInterval(function() {
-        document.dispatchEvent(new MouseEvent('mousemove', {
-            bubbles: true, clientX: 100, clientY: 100
-        }));
-    }, 30000);
+    var want = 'active';
+    var timer = null;
 
-    console.log('[tfl] Visibility override active — Teams will stay Available');
+    function tryApply() {
+        var tracker = findTracker();
+        return tracker ? apply(tracker, want) : false;
+    }
+
+    window.__tfl_applyIdle = function(state) {
+        want = state;
+        if (tryApply()) return;
+        if (timer) return;
+        var tries = 0;
+        timer = setInterval(function() {
+            tries++;
+            if (tryApply()) {
+                console.log('[tfl] Teams idle tracker found, state: ' + want);
+                clearInterval(timer);
+                timer = null;
+            } else if (tries >= 60) {
+                console.log('[tfl] Teams idle tracker not found, leaving native presence');
+                clearInterval(timer);
+                timer = null;
+            }
+        }, 1000);
+    };
+)JS";
+
+static const char* kBootstrapTail = R"JS(
 })();
 )JS";
 
-static const char* kVisibilityRestoreJS = R"JS(
-(function() {
-    // Stop fake mousemove
-    if (window.__tfl_mousemove_interval) {
-        clearInterval(window.__tfl_mousemove_interval);
-        window.__tfl_mousemove_interval = null;
-    }
+static const char* kActiveJS =
+    "window.__tfl_applyIdle && window.__tfl_applyIdle('active');";
+static const char* kIdleJS =
+    "window.__tfl_applyIdle && window.__tfl_applyIdle('idle');";
 
-    // Remove the visibilitychange suppressor
-    if (window.__tfl_visibility_suppressor) {
-        document.removeEventListener('visibilitychange', window.__tfl_visibility_suppressor, true);
-        window.__tfl_visibility_suppressor = null;
-    }
-
-    // Restore native document.hidden and document.visibilityState
-    delete document.hidden;
-    delete document.visibilityState;
-
-    // Notify Teams of the real visibility state
-    document.dispatchEvent(new Event('visibilitychange'));
-
-    console.log('[tfl] Visibility override paused — native status active');
-})();
-)JS";
-
-const char* idle_get_visibility_override_js() {
-    return kVisibilityOverrideJS;
+const char* idle_get_bootstrap_js() {
+    // Rebuilt per call so a reloaded page starts from the current real state.
+    static std::string js;
+    js = std::string(kBootstrapHead) +
+         (s_active ? "    window.__tfl_applyIdle('active');"
+                   : "    window.__tfl_applyIdle('idle');") +
+         kBootstrapTail;
+    return js.c_str();
 }
 
-const char* idle_get_visibility_restore_js() {
-    return kVisibilityRestoreJS;
+const char* idle_get_active_js() {
+    return kActiveJS;
+}
+
+const char* idle_get_idle_js() {
+    return kIdleJS;
 }
 
 // --- Idle monitor timer ---
@@ -171,16 +206,14 @@ static gboolean idle_check_cb(gpointer) {
     bool locked = is_screen_locked();
     bool should_be_active = (idle_sec >= 0) && (idle_sec < s_idle_timeout_sec) && !locked;
 
-    if (s_override_active && !should_be_active) {
-        // User went idle or locked — pause the override
-        fprintf(stderr, "[tfl] User idle (%ds) or locked — pausing visibility override\n", idle_sec);
-        s_js_callback(kVisibilityRestoreJS);
-        s_override_active = false;
-    } else if (!s_override_active && should_be_active) {
-        // User came back — re-enable the override
-        fprintf(stderr, "[tfl] User active again — re-enabling visibility override\n");
-        s_js_callback(kVisibilityOverrideJS);
-        s_override_active = true;
+    if (s_active && !should_be_active) {
+        fprintf(stderr, "[tfl] User idle (%ds) or locked — signaling Away\n", idle_sec);
+        s_js_callback(kIdleJS);
+        s_active = false;
+    } else if (!s_active && should_be_active) {
+        fprintf(stderr, "[tfl] User active again — signaling Available\n");
+        s_js_callback(kActiveJS);
+        s_active = true;
     }
 
     return G_SOURCE_CONTINUE;
@@ -189,10 +222,10 @@ static gboolean idle_check_cb(gpointer) {
 void idle_monitor_start(int idle_timeout_sec, IdleJsCallback js_callback) {
     s_idle_timeout_sec = idle_timeout_sec;
     s_js_callback = std::move(js_callback);
-    s_override_active = true;
+    s_active = true;
 
     if (idle_timeout_sec <= 0) {
-        fprintf(stderr, "[tfl] Idle monitor disabled (idle_timeout = 0) — always Available\n");
+        fprintf(stderr, "[tfl] Idle monitor disabled (idle_timeout = 0) — native presence\n");
         return;
     }
 
